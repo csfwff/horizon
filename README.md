@@ -38,14 +38,14 @@ npm run preview
 
 ## 网页部署（GitHub Pages）
 
-线上地址：<https://csfwff.github.io/horizon/>
+线上地址：<https://sszsj.com/horizon/>（`https://csfwff.github.io/horizon/` 会自动跳转到该地址）
 
 部署由 [`.github/workflows/deploy-pages.yml`](.github/workflows/deploy-pages.yml) 完成。为避免消耗有限的 GitHub Actions 时长，工作流**只有手动触发 `workflow_dispatch`**，没有 `push` / `pull_request` 触发器：平时 `git push` 不会自动构建或部署。
 
 需要更新网页时：
 
 1. 打开仓库 Actions → **Deploy web to GitHub Pages** → **Run workflow** → 选择 `main` → 运行。
-2. 等待 `build` 与 `deploy` 两个任务完成，访问 <https://csfwff.github.io/horizon/>。
+2. 等待 `build` 与 `deploy` 两个任务完成，访问 <https://sszsj.com/horizon/>。
 3. 首次使用需在仓库 Settings → Pages 将 Source 设为 **GitHub Actions**（已启用则无需重复）。
 
 本地构建使用相对资源路径（`base: './'`），同一份产物既能本地预览，也能在 `/horizon/` 子路径下访问。
