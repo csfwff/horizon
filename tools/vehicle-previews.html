@@ -1,0 +1,33 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>座驾预览导出</title>
+<style>body { background: #ebe5d3 } img { width: 280px }</style>
+<script type="module">
+  // Open through the development server and click the models to refresh public/cars.
+  import * as THREE from 'three';
+  import { VEHICLES } from '../src/data/vehicles.ts';
+  import { buildCarVisual } from '../src/vehicles/carMesh.ts';
+
+  const renderer = new THREE.WebGLRenderer({ alpha: true, antialias: true });
+  renderer.setSize(560, 320);
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  const camera = new THREE.OrthographicCamera(-2.8, 2.8, 1.6, -1.6, .1, 40);
+  camera.position.set(9, 3.6, 5);
+  camera.lookAt(0, 1.08, 0);
+  for (const spec of VEHICLES) {
+    const scene = new THREE.Scene();
+    const sun = new THREE.DirectionalLight(0xfff0d6, 2.3);
+    sun.position.set(4, 7, 1);
+    scene.add(sun, new THREE.HemisphereLight(0xfffaff, 0x94bfc0, 1.58), buildCarVisual(spec).root);
+    renderer.render(scene, camera);
+    const link = document.createElement('a');
+    link.href = renderer.domElement.toDataURL('image/webp', .95);
+    link.download = spec.id + '.webp';
+    const img = new Image();
+    img.alt = spec.model;
+    img.src = link.href;
+    link.appendChild(img);
+    document.body.appendChild(link);
+  }
+  renderer.dispose();
+</script>

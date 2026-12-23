@@ -1,0 +1,23 @@
+# Dependencies
+node_modules/
+
+# Build output — rebuilt by GitHub Actions on manual deployment
+dist/
+
+# Local agent / UI-generation artifacts
+.dsh/
+.oil-ui/
+oil-ui-tmp/
+shots/
+
+# Local logs, temp files and secrets
+*.log
+*.tmp
+*.tmpdir/
+.env
+.env.*
+!.env.example
+
+# Editor / OS files
+.DS_Store
+Thumbs.db
