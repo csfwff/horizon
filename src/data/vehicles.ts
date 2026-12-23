@@ -16,7 +16,7 @@ export const SEASONS: Record<SeasonId, SeasonConfig> = {
     sunPos: [-260, 95, 120], // 仰角约 18°，拉出柔和长影
     ambientColor: 0xb4d4e6,
     ambientIntensity: 1.35,
-    grassColor: 0xa3bd8a,
+    grassColor: 0x8fae74,
     foliagePrimary: 0x67996f,
     foliageSecondary: 0x9dc077, // 新叶阔叶林的亮色块
     asphaltColor: 0x5e5e5c,

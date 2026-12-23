@@ -2,6 +2,8 @@ import * as THREE from 'three';
 import { ROADS } from '../data/worldConfig';
 import type { RoadDefinition } from '../types/game';
 import {
+  ROAD_APRON_WIDTH,
+  ROAD_BED_DROP,
   ROAD_SURFACE_LIFT,
   getRoadStyle,
   getRoadTopOffset,
@@ -17,6 +19,7 @@ export interface RoadMaterials {
   concrete: THREE.MeshStandardMaterial;
   earthSkirt: THREE.MeshStandardMaterial;
   concreteSkirt: THREE.MeshStandardMaterial;
+  verge: THREE.MeshStandardMaterial;
   yellowLine: THREE.MeshStandardMaterial;
   whiteLine: THREE.MeshStandardMaterial;
 }
@@ -33,6 +36,7 @@ interface Miter {
 }
 
 const LINE_LIFT = 0.018;
+const softStep = (t: number): number => t * t * (3 - 2 * t);
 // 路口裁剪：别的道路路面（含中心线以外半宽）覆盖到本路路肩/裙边/标线时，
 // 裁掉重叠的小段，避免人行道与裙边像凸起条带一样横切过另一条路的行车道。
 const CLIP_PIECE_LEN = 1.25;
@@ -222,6 +226,7 @@ interface RoadBuffers {
   concrete: QuadBatch;
   earthSkirt: QuadBatch;
   concreteSkirt: QuadBatch;
+  verge: QuadBatch;
   yellow: QuadBatch;
   white: QuadBatch;
 }
@@ -456,6 +461,47 @@ function buildOneRoad(
       }
     }
 
+    // 路缘外的草皮/土质护坡裙带（与物理 sampleDrivingSurface 的缓坡同步）：
+    // 从路肩外缘平滑落到地形切槽，遮住老路基槽的 0.3m 落差，车轮上下路不再遇到垂直台阶。
+    const isBridgeSeg =
+      road.isBridge ||
+      road.isTunnel ||
+      (road.bridgeFrom ?? []).includes(i) ||
+      (road.id === 'city_ring' && nodes[i].x === 225 && nodes[j].x === 225 && ya + yb > 4);
+    if (!isBridgeSeg) {
+      const apronPieces = Math.max(1, Math.ceil(segLen / 3));
+      const sideVertices = 2; // 两段横向裙带近似 smoothstep 曲线
+      for (const side of [1, -1]) {
+        for (let k = 0; k < apronPieces; k++) {
+          const t0 = k / apronPieces;
+          const t1 = (k + 1) / apronPieces;
+          const tm = (t0 + t1) * 0.5;
+          const edgeAt = (t: number): number => ya + (yb - ya) * t - drop;
+          const bedAt = (t: number): number =>
+            nodes[i].y + (nodes[j].y - nodes[i].y) * t - ROAD_BED_DROP;
+          const vertex = (t: number, u: number): Vec3 => {
+            const p = subAt(t, side * (outer + ROAD_APRON_WIDTH * u), 0);
+            p.y = edgeAt(t) + (bedAt(t) - edgeAt(t)) * softStep(u);
+            return p;
+          };
+          for (let band = 0; band < sideVertices; band++) {
+            const u0 = band / sideVertices;
+            const u1 = (band + 1) / sideVertices;
+            const um = (u0 + u1) * 0.5;
+            const check = subAt(tm, side * (outer + ROAD_APRON_WIDTH * um), 0);
+            check.y = edgeAt(tm) + (bedAt(tm) - edgeAt(tm)) * softStep(um);
+            if (inOtherCarriageway(road, check.x, check.z, check.y, 0.35)) continue;
+            const a0 = vertex(t0, u0);
+            const a1 = vertex(t0, u1);
+            const b1 = vertex(t1, u1);
+            const b0 = vertex(t1, u0);
+            if (side > 0) buffers.verge.addQuad(a0, a1, b1, b0, true);
+            else buffers.verge.addQuad(a1, a0, b0, b1, true);
+          }
+        }
+      }
+    }
+
     // 标线
     if (style.hasEdgeLines) {
       const inset = style.kind === 'highway' ? 2.35 : style.kind === 'street' ? 0.46 : 0.38;
@@ -504,6 +550,7 @@ export function buildRoadNetworkMeshes(materials: RoadMaterials): THREE.Group {
     concrete: new QuadBatch(),
     earthSkirt: new QuadBatch(),
     concreteSkirt: new QuadBatch(),
+    verge: new QuadBatch(),
     yellow: new QuadBatch(),
     white: new QuadBatch(),
   };
@@ -540,6 +587,7 @@ export function buildRoadNetworkMeshes(materials: RoadMaterials): THREE.Group {
   add(buffers.sidewalk, materials.sidewalk);
   add(buffers.earthSkirt, materials.earthSkirt);
   add(buffers.concreteSkirt, materials.concreteSkirt);
+  add(buffers.verge, materials.verge);
   add(buffers.yellow, materials.yellowLine);
   add(buffers.white, materials.whiteLine);
   return group;

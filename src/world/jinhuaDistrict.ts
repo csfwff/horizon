@@ -1180,43 +1180,43 @@ function buildDragonTunnelPortals(ctx: StructureContext): void {
  */
 // 婺城体育馆（湖海塘北岸体育中心）：椭圆阶梯看台 + 环形雨棚 + 灯柱
 function buildStadium(ctx: StructureContext): void {
-  const cx = -60;
-  const cz = 490;
+  const cx = -75;
+  const cz = 518;
   const baseY = getTerrainHeight(cx, cz);
   const group = new THREE.Group();
   group.position.set(cx, baseY, cz);
 
   // 场地草皮
   const fieldMat = new THREE.MeshStandardMaterial({ color: 0x4d8a45, roughness: 0.95 });
-  const field = new THREE.Mesh(new THREE.CircleGeometry(27, 40), fieldMat);
+  const field = new THREE.Mesh(new THREE.CircleGeometry(19, 40), fieldMat);
   field.rotation.x = -Math.PI / 2;
-  field.scale.set(1, 0.62, 1);
+  field.scale.set(1, 0.64, 1);
   field.position.y = 0.12;
   field.receiveShadow = true;
   group.add(field);
 
-  // 四级椭圆看台：外圈越高，逐级退台
+  // 四级椭圆看台：外圈越高，逐级退台（外圈约 80×52m，避开二环高架与湖岸）
   const stepMat = new THREE.MeshStandardMaterial({ color: 0xd8d2c4, roughness: 0.88 });
   const seatMat = new THREE.MeshStandardMaterial({ color: 0xc4bdb0, roughness: 0.9 });
   const stepHeight = 3.1;
-  const innerR = 31;
+  const innerR = 24;
   for (let i = 0; i < 4; i++) {
-    const r = innerR + i * 4.2;
+    const r = innerR + i * 3.2;
     const topY = stepHeight * (i + 1);
     // 竖壁
     const wall = new THREE.Mesh(
       new THREE.CylinderGeometry(r, r, stepHeight, 44, 1, true),
       i % 2 === 0 ? stepMat : seatMat,
     );
-    wall.scale.set(1, 1, 0.62);
+    wall.scale.set(1, 1, 0.64);
     wall.position.y = topY - stepHeight / 2;
     wall.castShadow = true;
     wall.receiveShadow = true;
     group.add(wall);
     // 座面台阶
-    const tread = new THREE.Mesh(new THREE.RingGeometry(r, r + 4.2, 44), seatMat);
+    const tread = new THREE.Mesh(new THREE.RingGeometry(r, r + 3.2, 44), seatMat);
     tread.rotation.x = -Math.PI / 2;
-    tread.scale.set(1, 0.62, 1);
+    tread.scale.set(1, 0.64, 1);
     tread.position.y = topY;
     tread.receiveShadow = true;
     group.add(tread);
@@ -1229,17 +1229,17 @@ function buildStadium(ctx: StructureContext): void {
     metalness: 0.25,
     side: THREE.DoubleSide,
   });
-  const roof = new THREE.Mesh(new THREE.RingGeometry(innerR - 1.5, innerR + 20.5, 48), roofMat);
+  const roof = new THREE.Mesh(new THREE.RingGeometry(innerR - 1.2, innerR + 16, 48), roofMat);
   roof.rotation.x = -Math.PI / 2;
-  roof.scale.set(1, 0.62, 1);
+  roof.scale.set(1, 0.64, 1);
   roof.position.y = 14.6;
   roof.castShadow = true;
   group.add(roof);
   const columnMat = new THREE.MeshStandardMaterial({ color: 0xb9b3a6, roughness: 0.55, metalness: 0.35 });
   for (let k = 0; k < 14; k++) {
     const angle = (k / 14) * Math.PI * 2;
-    const px = Math.cos(angle) * (innerR + 18.5);
-    const pz = Math.sin(angle) * (innerR + 18.5) * 0.62;
+    const px = Math.cos(angle) * (innerR + 14.5);
+    const pz = Math.sin(angle) * (innerR + 14.5) * 0.64;
     const column = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.5, 14.4, 8), columnMat);
     column.position.set(px, 7.2, pz);
     column.castShadow = true;
@@ -1258,8 +1258,8 @@ function buildStadium(ctx: StructureContext): void {
   for (const [mx, mz] of [
     [innerR + 2, 0],
     [-innerR - 2, 0],
-    [0, (innerR + 2) * 0.62],
-    [0, -(innerR + 2) * 0.62],
+    [0, (innerR + 2) * 0.64],
+    [0, -(innerR + 2) * 0.64],
   ]) {
     const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.42, 26, 8), mastMat);
     mast.position.set(mx, 13, mz);
@@ -1273,9 +1273,9 @@ function buildStadium(ctx: StructureContext): void {
 
   ctx.scene.add(group);
 
-  // 场馆名牌（体育馆路弯道旁）
-  const signBase = getTerrainHeight(-141, 505);
-  addBoardMesh(ctx, '婺城体育馆', '湖海塘体育中心', -141, signBase + 2.7, 505, 0.55, 5.6, SIGN_BLUE, 0.34);
+  // 场馆名牌（体育馆路西侧）
+  const signBase = getTerrainHeight(-124, 505);
+  addBoardMesh(ctx, '婺城体育馆', '湖海塘体育中心', -124, signBase + 2.7, 505, -Math.PI / 2, 5.6, SIGN_BLUE, 0.3);
 }
 
 export function buildJinhuaStructures(ctx: StructureContext): void {

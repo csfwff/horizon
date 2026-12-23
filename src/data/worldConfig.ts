@@ -129,7 +129,7 @@ export const ROADS: RoadDefinition[] = [
     surface: 'asphalt',
     kind: 'street',
     nodes: [
-      { x: -460, y: 0.2, z: -245 },
+      { x: -401, y: 0.2, z: -245 },
       { x: -180, y: 0.2, z: -245 },
       { x: -20, y: 0.2, z: -245 },
       { x: 120, y: 0.2, z: -245 },
@@ -208,9 +208,7 @@ export const ROADS: RoadDefinition[] = [
       { x: -216, y: 0.2, z: -48 }, // 婺江北岸（环城路桥北引桥）
       { x: -360, y: 0.6, z: -65 },
       { x: -391, y: 1.2, z: -158 }, // 绕过村心池塘东岸
-      { x: -390, y: 1.6, z: -205 },
-      { x: -420, y: 2.2, z: -228 },
-      { x: -432, y: 2.0, z: -232 }, // 棋坪村南口
+      { x: -386, y: 1.8, z: -198 }, // 棋坪村口（村外空场，不入宅基）
     ],
   },
   // 8. 西南赤壁丹崖 & 玄石村越野线
@@ -554,8 +552,8 @@ export const ROADS: RoadDefinition[] = [
       { x: 0, y: 0.2, z: 315 },
       { x: -25, y: 0.2, z: 415 },
       { x: -105, y: 0.2, z: 443 },
-      { x: -135, y: 0.2, z: 490 },
-      { x: -110, y: 1.0, z: 555 },
+      { x: -140, y: 0.2, z: 490 },
+      { x: -140, y: 3.0, z: 555 },
       { x: -55, y: 3.0, z: 610 },
     ],
   },
@@ -630,7 +628,7 @@ export const LANDMARKS: LandmarkDef[] = [
   { id: 'ring_express', name: '婺城二环快速路', subtitle: '高架与隧道混合环线 · 西山隧道口', x: -433, z: 265, color: '#8fa3b0' },
   { id: 'huhaitang', name: '湖海塘', subtitle: '城南千顷大湖 · 环湖路与白鹭', x: 140, z: 610, color: '#6fb5d8' },
   { id: 'xianyuan', name: '仙源湖水库', subtitle: '南山山间平湖 · 环库公路与松林', x: -140, z: 830, color: '#5f9fc9' },
-  { id: 'stadium', name: '婺城体育馆', subtitle: '湖海塘北岸体育中心 · 环形看台', x: -60, z: 490, color: '#d8c9a3' },
+  { id: 'stadium', name: '婺城体育馆', subtitle: '湖海塘西岸体育中心 · 环形看台', x: -75, z: 518, color: '#d8c9a3' },
 ];
 
 export const PR_STUNTS: PRStuntDef[] = [

@@ -331,6 +331,7 @@ export function buildCarVisual(spec: VehicleSpec): CarVisualRig {
   contactShadow.rotation.x = -Math.PI / 2;
   contactShadow.position.y = 0.03;
   contactShadow.renderOrder = 1;
+  contactShadow.name = 'contactShadow';
   root.add(contactShadow);
 
   const headlightMat = new THREE.MeshStandardMaterial({

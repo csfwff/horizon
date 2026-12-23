@@ -14,6 +14,7 @@ import {
 } from '../data/worldConfig';
 import type { RoadDefinition, SurfaceType } from '../types/game';
 import {
+  ROAD_APRON_WIDTH,
   ROAD_BED_DROP,
   ROAD_BLEND_WIDTH,
   ROAD_FLAT_EXTRA,
@@ -124,6 +125,16 @@ function buildRoadSegments(): void {
 }
 
 buildRoadSegments();
+
+// A grid triangle can cross two road corridors. Keep the lower cut when
+// they overlap, even when the elevated centerline is nearer to the vertex.
+const cuts = [...FLAT_SEGMENTS, ...BRIDGE_SEGMENTS].map(seg => {
+  const radius = getRoadShoulderHalfWidth(seg.road) + 11;
+  const margin = radius + ROAD_BLEND_WIDTH;
+  return { seg, radius, left: Math.min(seg.ax, seg.bx) - margin,
+    right: Math.max(seg.ax, seg.bx) + margin, north: Math.min(seg.az, seg.bz) - margin,
+    south: Math.max(seg.az, seg.bz) + margin };
+});
 
 function closestPointOnSegments(x: number, z: number, list: Segment2D[], minY = -Infinity, maxY = Infinity) {
   let bestDistSq = Infinity;
@@ -350,38 +361,35 @@ export function getRawNaturalHeight(x: number, z: number): number {
   return h;
 }
 
-// 地形在路肩外缘处略低于路缘石顶（隐藏裙边余量，同时让上下路无缝衔接）
-const ROAD_SHELF_GAP = 0.015;
-
 // 供网格建造与一般地形查询使用的连续地形高度（地面路已压平，桥与隧道不拉高河床/压塌山体）
 export function getTerrainHeight(x: number, z: number): number {
   let h = getRawNaturalHeight(x, z);
 
   // 压平地面公路并形成平滑路肩／山体切坡：
-  // - 路面与路肩的正下方压到 roadY - ROAD_BED_DROP，由实体路面遮盖，避免地形三角面顶穿；
-  // - 路肩外缘的平盘抬到与路肩外缘齐平（仅低 1.5cm），再经 ROAD_BLEND_WIDTH 缓坡回接自然地形。
-  // 旧做法把路肩外 6~11m 全部挖到 roadY-0.32，形成一圈深沟：车辆从草地/路边斜切上公路时
-  // 地面高度会瞬间跳变约 0.3m，采样高度差被物理层换算成垂直速度而弹起，也造成路网“翘起”。
+  // 路肩外再平 ROAD_FLAT_EXTRA 米，并把河床/路面之下压低 ROAD_BED_DROP；路面的实体由连续路面网格覆盖。
+  // 这样即使在陡坡上，地形三角面也不会顶穿路面，路肩外的边坡再缓缓回接自然地形。
+  // 注：这段路基槽保留给地形网格的粗三角面净空；物理贴地采样在路缘外另用
+  // ROAD_APRON_WIDTH 的缓坡裙带过渡（见 sampleDrivingSurface），因此不会再出现 0.3m 台阶弹跳。
   const nearest = closestPointOnSegments(x, z, FLAT_SEGMENTS);
   if (nearest.seg) {
-    const road = nearest.seg.road;
-    const style = getRoadStyle(road);
-    const shoulderEdge = getRoadShoulderHalfWidth(road);
-    const flatHalf = shoulderEdge + ROAD_FLAT_EXTRA;
+    const flatHalf = getRoadShoulderHalfWidth(nearest.seg.road) + ROAD_FLAT_EXTRA;
     const blend = 1 - smoothstep(flatHalf, flatHalf + ROAD_BLEND_WIDTH, nearest.dist);
     if (blend > 0.001) {
-      const edgeTop = nearest.y + getRoadTopOffset(road) - style.shoulderDrop;
-      const shelfY = edgeTop - ROAD_SHELF_GAP;
-      // 水面/河滩不填高：避免引桥附近的路基台把河面切出一块突兀的土台。
-      const wetGround = h < WATER_LEVEL + 0.25;
-      const targetY =
-        nearest.dist <= shoulderEdge + 0.05
-          ? Math.min(shelfY, nearest.y - ROAD_BED_DROP)
-          : wetGround
-            ? Math.min(h, shelfY)
-            : shelfY;
-      h = h * (1 - blend) + targetY * blend;
+      const bedY = nearest.y - ROAD_BED_DROP;
+      h = h * (1 - blend) + bedY * blend;
     }
+  }
+
+  const uncut = h;
+  for (const cut of cuts) {
+    if (x < cut.left || x > cut.right || z < cut.north || z > cut.south) continue;
+    const s = cut.seg;
+    if (s.lenSq < 1e-6) continue;
+    const t = Math.max(0, Math.min(1, ((x - s.ax) * s.dx + (z - s.az) * s.dz) / s.lenSq));
+    const bed = s.ay + t * (s.by - s.ay) - ROAD_BED_DROP;
+    if (h <= bed) continue;
+    const dist = Math.hypot(x - s.ax - s.dx * t, z - s.az - s.dz * t);
+    h = Math.min(h, bed + (uncut - bed) * smoothstep(cut.radius, cut.radius + ROAD_BLEND_WIDTH, dist));
   }
   return h;
 }
@@ -502,8 +510,8 @@ export function sampleDrivingSurface(
   if (groundSeg.seg) {
     const road = groundSeg.seg.road;
     const shoulderHalf = getRoadShoulderHalfWidth(road);
+    const top = groundSeg.y + getRoadTopOffset(road);
     if (groundSeg.dist <= shoulderHalf + 0.05) {
-      const top = groundSeg.y + getRoadTopOffset(road);
       let surf = road.surface;
       if (surf === 'asphalt') {
         if (isWinter && terrainY > 14) surf = 'snow';
@@ -513,6 +521,27 @@ export function sampleDrivingSurface(
         groundY: shoulderGroundY(road, groundSeg.dist, top),
         surface: surf,
         roadName: road.name,
+        inTunnel: false,
+        onBridge: false,
+      };
+    }
+    // 路缘外的护坡裙带：从路肩外缘平滑落到地形切槽，避免 0.3m 垂直台阶
+    // 被物理层当成坡度换算成起跳速度。视觉上由 roadMesh 的 verge 裙带同步绘制。
+    const apronStart = shoulderHalf + 0.05;
+    const apronEnd = apronStart + ROAD_APRON_WIDTH;
+    if (groundSeg.dist <= apronEnd) {
+      const edgeTop = shoulderGroundY(road, shoulderHalf + 0.05, top);
+      const u = Math.max(0, Math.min(1, (groundSeg.dist - apronStart) / ROAD_APRON_WIDTH));
+      const blend = u * u * (3 - 2 * u);
+      const apronSurface: SurfaceType =
+        road.surface === 'dirt'
+          ? 'dirt'
+          : isWinter && terrainY > 14
+            ? 'snow'
+            : 'grass';
+      return {
+        groundY: edgeTop + (terrainY - edgeTop) * blend,
+        surface: apronSurface,
         inTunnel: false,
         onBridge: false,
       };

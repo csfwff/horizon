@@ -86,8 +86,8 @@ const sites: Site[] = [
   ...JINHUA_BUILDINGS.map(b => ({ ...b, h: b.h + (b.roofH ?? 0.5) })),
   ...alleys.map(([x, z, yaw]) => ({ x, z, yaw, w: 15, d: 10, h: 9.5 })),
   { ...pavilion, w: 24, d: 18, h: 14 }, station, palace, ...markets, ...village, ...huts,
-  // 婺城体育馆（椭圆阶梯看台，外圈约 100×62）
-  { x: -60, z: 490, w: 100, d: 62, h: 15 },
+  // 婺城体育馆（湖海塘西岸；椭圆阶梯看台外圈约 80×52）
+  { x: -75, z: 518, w: 82, d: 54, h: 15 },
   ...BARN_FINDS.map(b => ({ ...b, w: 10, d: 8, h: 5.5 })),
   { x: -235.35, z: -222.9, w: 14.2, d: 3.6, h: 5.8 },
   ...[-253, -271].map(x => ({ x, z: -222.9, w: 16, d: 3.3, h: 4.2 })),

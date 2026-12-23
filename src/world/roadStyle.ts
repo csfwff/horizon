@@ -2,6 +2,8 @@ import type { RoadDefinition, RoadKind } from '../types/game';
 
 /** 路面网格相对道路节点的统一抬升；物理采样也使用同一数值。 */
 export const ROAD_SURFACE_LIFT = 0.03;
+/** 路肩外缘到地形切槽之间的物理缓坡裙带宽度（视觉上对应草皮/土质护坡）。 */
+export const ROAD_APRON_WIDTH = 2.4;
 /** 地形在道路走廊内被压到路面以下多少，保证三角面不会顶穿路面。 */
 export const ROAD_BED_DROP = 0.32;
 /** 道路走廊在路肩之外继续压平的安全宽度。 */

@@ -4,6 +4,21 @@ import { vehicleBounds } from '../src/world/contacts';
 import { VEHICLES } from '../src/data/vehicles';
 import { buildCarVisual } from '../src/vehicles/carMesh';
 
+// Node 测试环境没有 DOM：车底接触阴影只调用 2D canvas 绘制接口，补最小桩。
+if (typeof (globalThis as { document?: unknown }).document === 'undefined') {
+  (globalThis as { document?: unknown }).document = {
+    createElement: () => ({
+      width: 0,
+      height: 0,
+      getContext: () => ({
+        fillStyle: '',
+        createRadialGradient: () => ({ addColorStop: () => undefined }),
+        fillRect: () => undefined,
+      }),
+    }),
+  };
+}
+
 for (const spec of VEHICLES) {
   const rig = buildCarVisual(spec);
   assert.equal(rig.cockpitGroup.visible, false);
@@ -12,7 +27,7 @@ for (const spec of VEHICLES) {
   let triangles = 0;
   rig.root.updateMatrixWorld();
   rig.root.traverseVisible(mesh => {
-    if (!(mesh instanceof THREE.Mesh)) return;
+    if (!(mesh instanceof THREE.Mesh) || mesh.name === 'contactShadow') return;
     const geometry = mesh.geometry;
     assert.ok(rig.cockpitOccluders.includes(mesh));
     assert.ok(geometry.attributes.position.array.every(Number.isFinite));
