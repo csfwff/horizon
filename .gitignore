@@ -18,6 +18,11 @@ shots/
 .env.*
 !.env.example
 
+# Raw map/elevation downloads used only by tools/mapdata (source: OSM + Terrarium)
+tools/mapdata/raw/
+tools/mapdata/__pycache__/
+tools/mapdata/preview.png
+
 # Editor / OS files
 .DS_Store
 Thumbs.db

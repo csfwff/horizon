@@ -79,12 +79,21 @@ const world = buildWorld(scene, renderer);
 const sound = new SoundEngine();
 
 const playerCar = new SimcadeCarController(scene, VEHICLES[0]);
+if (import.meta.env.DEV) {
+  (window as unknown as { __horizonDebug?: unknown }).__horizonDebug = {
+    THREE, scene, camera, renderer, world, playerCar,
+  };
+}
 const pack = new RacePack(scene);
 const cameraDirector = new CameraDirector(camera, playerCar.visual);
 
 let currentSeasonId: SeasonId = 'spring';
 let currentVehicleIdx = 0;
 let appMode: GameMode = 'title';
+if (import.meta.env.DEV) {
+  const debug = (window as unknown as { __horizonDebug?: Record<string, unknown> }).__horizonDebug;
+  if (debug) debug.getMode = () => appMode;
+}
 let selectedRaceId: RaceEventId = DEFAULT_RACE_ID;
 let activeRace: RaceEventDef | null = null;
 let racePhase: RacePhase = 'idle';
@@ -112,7 +121,7 @@ let lastTelemetry: TelemetryState = {
   collisionImpact: 0,
   x: -20,
   y: 0.25,
-  z: 132,
+  z: 20,
   headingRad: Math.PI,
 };
 let lastCollisionShake = 0;
@@ -610,7 +619,7 @@ function beginJourney(): void {
     if (first) {
       hud.pushLog(
         '晨雾未散，车灯初暖',
-        '沿朱红长桥【赤龙飞渡】向北，去往青云三十六盘、瑶镜天湖与卧舟水洞。',
+        '沿朱红长桥【赤龙飞渡】向北，去往岚山盘道、瑶镜天湖与卧舟水洞。',
         { stamp: '启' },
       );
     } else {
@@ -633,7 +642,7 @@ function returnToTitle(): void {
   hud.setHudHidden(false);
   hudHidden = false;
   const { isWinter, isSpring } = seasonFlags();
-  playerCar.resetTo(-20, 132, Math.PI, isWinter, isSpring);
+  playerCar.resetTo(-20, 20, Math.PI, isWinter, isSpring);
   playerCar.velocity.set(0, 0, 0);
   playerCar.angularVel = 0;
   syncCarVisual();
@@ -963,7 +972,7 @@ refreshProgressionUi();
 
 // 初始世界：春雨微湿，车停在赤龙飞渡南桥头
 world.applySeason(SEASONS[currentSeasonId]);
-playerCar.resetTo(-20, 132, Math.PI, false, true);
+playerCar.resetTo(-20, 20, Math.PI, false, true);
 playerCar.velocity.set(0, 0, 0);
 playerCar.angularVel = 0;
 syncCarVisual();
@@ -1225,6 +1234,7 @@ function frame(nowMs: number): void {
   playerCar.visual.cockpitGroup.visible = cockpitActive;
 
   // 世界氛围（云、波光、舟鸟、雪雨、灯火）在所有模式中都保持呼吸
+  world.setStuntMarkersVisible(appMode !== 'title');
   world.updateEffects(dt, nowSec, playerCar.position);
 
   composer.render(dt);

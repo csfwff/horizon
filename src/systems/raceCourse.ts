@@ -17,17 +17,16 @@ function itinerary(event: RaceEventDef): Node[] {
   const start = flat(event.start.x, event.start.z);
   const end = event.checkpoints[event.checkpoints.length - 1];
   const finish = flat(end.x, end.z);
-  const twin = road('shuanglong_bridge').slice().reverse();
+  const bridge = road('qingluan_bridge');
   switch (event.id) {
     case 'railway_dash': return [start, finish];
-    case 'shuanglong_run': return [start, ...twin, finish];
+    case 'qingluan_run': return [start, ...bridge, finish];
     case 'danxia_sprint': return road('southwest_offroad').slice().reverse();
     case 'shanhe_circuit': {
-      const city = road('city_ring');
+      const tunnel = road('dragon_tunnel');
       return [
-        { ...start, y: 1.67 }, ...road('red_bridge').slice(1), ...road('mountain_climb'),
-        ...road('dragon_tunnel').slice(1), ...city.slice(2, 7).reverse(),
-        flat(68, 155), ...twin, flat(68, -105), ...road('railway_drag').slice(-2).reverse(), finish,
+        start, ...road('red_bridge'), ...road('mountain_climb'),
+        ...tunnel.slice().reverse(), ...road('beishan_serpentine'), finish,
       ];
     }
   }
@@ -53,8 +52,9 @@ export class RaceCourse {
     for (let i = 1; i < nodes.length - 1; i++) {
       const a = nodes[i - 1], b = nodes[i], c = nodes[i + 1];
       const incoming = length(a, b), outgoing = length(b, c);
+      if (incoming < 1e-4 || outgoing < 1e-4) { add(b); continue; }
       const dot = ((b.x - a.x) * (c.x - b.x) + (b.z - a.z) * (c.z - b.z)) / (incoming * outgoing);
-      if (dot > 0.995) { add(b); continue; }
+      if (!Number.isFinite(dot) || dot > 0.995) { add(b); continue; }
       const cut = Math.min(7, incoming * 0.35, outgoing * 0.35);
       const entry = mix(b, a, cut / incoming), exit = mix(b, c, cut / outgoing);
       for (let j = 0; j <= 12; j++) {

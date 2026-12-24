@@ -5,19 +5,20 @@ export const DEFAULT_RACE_ID: RaceEventId = 'shanhe_circuit';
 
 /**
  * 各赛事共用同一套计时、检查点与结算逻辑：
- * - 青川环线最长、弯道与水洞最多，是原来的十五检查点正赛；
- * - 赤壁丹崖拉力走西南砂石野径，经过丹霞跳台；
- * - 铁笛驿道冲刺是旧驿直线加速赛，适合短时间反复刷纪录。
+ * - 青川环线最长：赤龙飞渡、岚山盘道、卧舟水洞与岚山回环；
+ * - 赤壁丹崖拉力走西南砂石野径，经过断崖跳台；
+ * - 铁笛驿道冲刺是旧驿直线加速赛，适合短时间反复刷纪录；
+ * - 青鸾飞渡沿青鸾街跨江而过，是穿城短程冲刺。
  */
 export const RACE_EVENTS: RaceEventDef[] = [
   {
     id: 'shanhe_circuit',
     name: '青川环线',
     kicker: '山河计时',
-    description: '赤龙飞渡、霁溪环城、青云三十六盘、卧舟水洞，跨济川桥，经双龙街折返旧驿；十五处检查点。',
-    start: { x: -20, z: 140, heading: Math.PI },
+    description: '跨赤龙飞渡，登岚山盘道，穿卧舟水洞，沿岚山回环下山；十五处检查点。',
+    start: { x: -20, z: 95, heading: Math.PI },
     checkpoints: RACE_CHECKPOINTS,
-    starTimes: [210, 165, 135],
+    starTimes: [245, 190, 150],
     rivalPace: 26,
     rewardFame: 1800,
     rewardCredits: 9000,
@@ -26,15 +27,15 @@ export const RACE_EVENTS: RaceEventDef[] = [
     id: 'danxia_sprint',
     name: '赤壁丹崖拉力',
     kicker: '丹霞计时',
-    description: '自婺南高速西口折入赤壁野径，越过丹霞跳台，沿砂石山壁绕一圈返回；六处检查点。',
-    start: { x: -20, z: 245, heading: Math.atan2(-100, 145) },
+    description: '自霁州西口折入赤壁野径，越过丹霞断崖跳台，沿砂石山壁绕回；六处检查点。',
+    start: { x: -520, z: 560, heading: Math.atan2(-40, 120) },
     checkpoints: [
-      { x: -120, z: 390, width: 19 },
-      { x: -340, z: 475, width: 19 },
-      { x: -460, z: 444, width: 18 },
-      { x: -535, z: 425, width: 18 },
-      { x: -460, z: 325, width: 18 },
-      { x: -390, z: 245, width: 18 },
+      { x: -560, z: 680, width: 19 },
+      { x: -640, z: 820, width: 19 },
+      { x: -800, z: 880, width: 18 },
+      { x: -950, z: 820, width: 18 },
+      { x: -980, z: 480, width: 18 },
+      { x: -560, z: 420, width: 18 },
     ],
     starTimes: [125, 95, 72],
     rivalPace: 19,
@@ -45,29 +46,36 @@ export const RACE_EVENTS: RaceEventDef[] = [
     id: 'railway_dash',
     name: '铁笛驿道冲刺',
     kicker: '驿道冲刺',
-    description: '从 1932 铁笛旧驿（江北）出发，沿直线驿道一口气跑过六处检查点，冲至东端接驳口。',
-    start: { x: -390, z: -245, heading: Math.PI / 2 },
+    description: '从 1932 铁笛旧驿出发，沿直线驿道一口气跑过六处检查点，冲至东端接驳口。',
+    start: { x: -430, z: -130, heading: Math.PI / 2 },
     checkpoints: [
-      { x: -300, z: -245, width: 16 },
-      { x: -215, z: -245, width: 16 },
-      { x: -130, z: -245, width: 16 },
-      { x: -45, z: -245, width: 16 },
-      { x: 40, z: -245, width: 16 },
-      { x: 110, z: -245, width: 16 },
+      { x: -300, z: -130, width: 16 },
+      { x: -215, z: -130, width: 16 },
+      { x: -130, z: -130, width: 16 },
+      { x: -45, z: -130, width: 16 },
+      { x: 40, z: -130, width: 16 },
+      { x: 110, z: -130, width: 16 },
     ],
-    starTimes: [21, 15, 12],
+    starTimes: [22, 16, 13],
     rivalPace: 40,
     rewardFame: 1200,
     rewardCredits: 6000,
   },
   {
-    id: 'shuanglong_run',
-    name: '双龙飞渡',
-    kicker: '金华 · 穿城冲刺',
-    description: '从双龙南街向北，越过双龙桥的桥脊，冲向江北路口。过桥后留出刹车距离。',
-    start: { x: 68, z: 300, heading: Math.PI },
-    checkpoints: [245, 155, 88, 24, -22, -82].map((z) => ({ x: 68, z, width: 14 })),
-    starTimes: [14, 9, 7],
+    id: 'qingluan_run',
+    name: '青鸾飞渡',
+    kicker: '霁川 · 穿城冲刺',
+    description: '从青鸾桥南口向北，越过桥脊，冲向江北路口。过桥后留出刹车距离。',
+    start: { x: -75, z: 112, heading: Math.PI },
+    checkpoints: [
+      { x: -74, z: 100, width: 14 },
+      { x: -78, z: 60, width: 14 },
+      { x: -97, z: 10, width: 14 },
+      { x: -112, z: -30, width: 14 },
+      { x: -117, z: -58, width: 14 },
+      { x: -118, z: -70, width: 16 },
+    ],
+    starTimes: [9, 6, 5],
     rivalPace: 48,
     rewardFame: 1100,
     rewardCredits: 5500,

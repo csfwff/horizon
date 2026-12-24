@@ -48,18 +48,24 @@ const PHOTO_FILTERS: { id: PhotoFilter; label: string; hint: string }[] = [
 ];
 
 const TELEPORTS: { label: string; note: string; value: string }[] = [
-  { label: '赤龙飞渡', note: '红桥南岸 · 江声入耳', value: '-20,132,3.14159' },
-  { label: '1932 铁笛旧驿', note: '直线驿道 · 老月台', value: '-280,-245,1.57' },
-  { label: '青云三十六盘', note: '山脚起弯 · 长坡', value: '-210,-120,2.5' },
-  { label: '卧舟水洞', note: '南口洞天 · 湖山在望', value: '165,-160,0' },
-  { label: '瑶镜天湖', note: '南岸雪堤 · 冬季冰面', value: '-165,-326,3.14159' },
-  { label: '梦华千宫', note: '万象风华台前', value: '345,270,0.4' },
-  { label: '双龙桥', note: '婺江新桥 · 双龙街口', value: '68,168,3.14159' },
-  { label: '婺州新街', note: '双龙街 · 海棠路口', value: '68,300,3.14159' },
-  { label: '北山盘道', note: '金华山发卡弯 · 云雾茶垄', value: '6,-170,1.02' },
-  { label: '双龙洞北口', note: '北山盘道尽头 · 洞门', value: '164,-326,0' },
-  { label: '西山隧道', note: '二环西段 · 穿山而行', value: `${WEST_TUNNEL.x},${WEST_TUNNEL.start + 12},0` },
-  { label: 'G60 婺南高速', note: '沪昆高速 · 婺南绕城', value: '520,250,0.8' },
+  { label: '赤龙飞渡', note: '红桥南岸 · 江声入耳', value: '-20,95,3.14159' },
+  { label: '1932 铁笛旧驿', note: '直线驿道 · 老月台', value: '-140,-130,1.5708' },
+  { label: '岚山盘道', note: '山脚起弯 · 长坡', value: '13,-141,3.14159' },
+  { label: '卧舟水洞', note: '南口洞天 · 湖山在望', value: '-204,-940,3.14159' },
+  { label: '瑶镜天湖', note: '南岸雪堤 · 冬季冰面', value: '-173,-925,3.14159' },
+  { label: '梦华千宫', note: '万象风华台前', value: '675,690,0' },
+  { label: '青鸾桥', note: '霁江新虹 · 青鸾街口', value: '-75,112,3.14159' },
+  { label: '霁州旧城', note: '凌云塔 · 醉月阁', value: '106,-54,3.14159' },
+  { label: '栖鹭湖', note: '环湖路 · 白鹭浅滩', value: '-128,576,1.5708' },
+  { label: '霁川体育中心', note: '栖鹭湖南岸 · 环形看台', value: '-20,583,0' },
+  { label: '栖霞隧道', note: '快速环路 · 穿山而行', value: `${WEST_TUNNEL.x},${WEST_TUNNEL.start + 12},0` },
+  { label: 'S12 霁川绕城高速', note: '北环高速 · 城市快速通道', value: '433.76,-545.75,0.8' },
+  { label: '锦帆云肆', note: '东郊商贸矩阵', value: '760,256,1.5708' },
+  { label: '太极棋坪村', note: '八卦水乡 · 花海梯田', value: '-800,-500,0' },
+  { label: '赤壁丹崖', note: '红岩绝壁 · 玄石烟村', value: '-800,880,0' },
+  { label: '云岫湖', note: '南屏山间 · 环库公路', value: '-360,785,0' },
+  { label: '云帆广场', note: '商业地标 · 玻璃中庭', value: '199,76,3.14159' },
+  { label: '青溪田畴', note: '城南田垄 · 四时新绿', value: '90,439,0' },
 ];
 
 const ZONE_DEFAULT: Record<string, { name: string; sub: string }> = {
@@ -1180,8 +1186,9 @@ export class HudManager {
     this.speedHudEl.classList.toggle('is-boosting', t.boosting);
 
     // 所在域（抵达新区域时出现片刻，不长期占据画面）
-    let zone = t.surface === 'tunnel' && Math.abs(t.x - WEST_TUNNEL.x) < 12
-      ? { name: '西山隧道', sub: '二环西段 · 穿山灯廊' }
+    let zone = t.surface === 'tunnel' && Math.abs(t.x - WEST_TUNNEL.x) < 12 &&
+      t.z > WEST_TUNNEL.start - 5 && t.z < WEST_TUNNEL.end + 5
+      ? { name: '栖霞隧道', sub: '快速环路 · 穿山灯廊' }
       : ZONE_DEFAULT[t.surface];
     if (!zone) {
       let best = Infinity;
@@ -1199,11 +1206,11 @@ export class HudManager {
       }
       if (!name) {
         if (t.y > 15) {
-          name = '青云山脊';
+          name = '岚山山脊';
           sub = '高岭长坡 · 风过松涛';
         } else if (t.z < -330) {
-          name = '瑶镜天湖';
-          sub = '四时山色 · 湖光入镜';
+          name = '北岚山麓';
+          sub = '山道盘桓 · 云雾茶垄';
         } else if (t.x > 330) {
           name = '梦华千宫';
           sub = '千宫灯火 · 云外殿阁';

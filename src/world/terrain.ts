@@ -1,8 +1,10 @@
+import { CITY_LAKES, CITY_TERRAIN } from '../data/cityWorld';
 import {
   CONFLUENCE,
   HUHAITANG,
   LAKE_CENTER,
-  LAKE_RADIUS,
+  LAKE_RX,
+  LAKE_RZ,
   LAKE_WATER_Y,
   RIVER_PATHS,
   ROADS,
@@ -50,26 +52,65 @@ export interface RampDef {
 export const STUNT_RAMPS: RampDef[] = [
   {
     id: 'ramp_danxia',
-    x: -440,
-    z: 300,
-    headingRad: Math.PI * 0.85,
+    x: -875,
+    z: 850,
+    headingRad: Math.atan2(-150, -60),
     length: 22,
     width: 10,
     height: 6.2,
-    baseY: 1.6,
+    baseY: 7.2,
   },
   {
     id: 'ramp_palace',
-    x: 315,
-    z: 275,
-    headingRad: Math.PI * 0.35,
+    x: 605,
+    z: 455,
+    headingRad: Math.atan2(60, 175),
     length: 20,
     width: 10,
     height: 5.2,
-    baseY: 0.2,
+    baseY: 4.2,
   },
 ];
 
+// ---------------------------------------------------------------------------
+// Base terrain: a real elevation sample, converted into a stylised sandbox.
+// ---------------------------------------------------------------------------
+function decodeTerrainGrid(): Float32Array {
+  const binary = atob(CITY_TERRAIN.data);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  const view = new DataView(bytes.buffer);
+  const count = CITY_TERRAIN.size * CITY_TERRAIN.size;
+  const out = new Float32Array(count);
+  for (let i = 0; i < count; i++) {
+    out[i] = view.getInt16(i * 2, true) * CITY_TERRAIN.scale;
+  }
+  return out;
+}
+
+const TERRAIN_GRID = decodeTerrainGrid();
+const TERRAIN_GRID_SIZE = CITY_TERRAIN.size;
+const TERRAIN_GRID_STEP = (CITY_TERRAIN.extent * 2) / (TERRAIN_GRID_SIZE - 1);
+
+/** Natural (pre-road-cut) terrain height from the sampled elevation grid. */
+export function getDemHeight(x: number, z: number): number {
+  const fx = (x + CITY_TERRAIN.extent) / TERRAIN_GRID_STEP;
+  const fz = (z + CITY_TERRAIN.extent) / TERRAIN_GRID_STEP;
+  const ix = Math.max(0, Math.min(TERRAIN_GRID_SIZE - 2, Math.floor(fx)));
+  const iz = Math.max(0, Math.min(TERRAIN_GRID_SIZE - 2, Math.floor(fz)));
+  const tx = Math.max(0, Math.min(1, fx - ix));
+  const tz = Math.max(0, Math.min(1, fz - iz));
+  const i = iz * TERRAIN_GRID_SIZE + ix;
+  const a = TERRAIN_GRID[i];
+  const b = TERRAIN_GRID[i + 1];
+  const c = TERRAIN_GRID[i + TERRAIN_GRID_SIZE];
+  const d = TERRAIN_GRID[i + TERRAIN_GRID_SIZE + 1];
+  return (a * (1 - tx) + b * tx) * (1 - tz) + (c * (1 - tx) + d * tx) * tz;
+}
+
+// ---------------------------------------------------------------------------
+// Road corridor ownership: ground / bridge / tunnel.
+// ---------------------------------------------------------------------------
 const GROUND_SEGMENTS: Segment2D[] = [];
 const BRIDGE_SEGMENTS: Segment2D[] = [];
 const TUNNEL_SEGMENTS: Segment2D[] = [];
@@ -87,34 +128,22 @@ function buildRoadSegments(): void {
       const dx = b.x - a.x;
       const dz = b.z - a.z;
       const seg: Segment2D = {
-        ax: a.x,
-        ay: a.y,
-        az: a.z,
-        bx: b.x,
-        by: b.y,
-        bz: b.z,
-        dx,
-        dz,
+        ax: a.x, ay: a.y, az: a.z,
+        bx: b.x, by: b.y, bz: b.z,
+        dx, dz,
         lenSq: dx * dx + dz * dz,
         road,
       };
 
-      const isBridgeCitySeg =
-        road.id === 'city_ring' && Math.abs(a.x - 225) < 5 && Math.abs(b.x - 225) < 5 && a.y + b.y > 4;
       const isMarkedViaduct = (road.bridgeFrom ?? []).includes(i);
-
       if (road.isTunnel) {
         TUNNEL_SEGMENTS.push(seg);
         const [boreStart, boreEnd] = road.tunnelRange ?? [
-          Math.min(a.z, b.z),
-          Math.max(a.z, b.z),
+          Math.min(a.z, b.z), Math.max(a.z, b.z),
         ];
         const midZ = (a.z + b.z) * 0.5;
-        // 洞身之外（洞口外引道）也要压平地形，避免路面被山脚三角面顶穿。
-        if (midZ > boreEnd + 1 || midZ < boreStart - 1) {
-          FLAT_SEGMENTS.push(seg);
-        }
-      } else if (road.isBridge || isBridgeCitySeg || isMarkedViaduct) {
+        if (midZ > boreEnd + 1 || midZ < boreStart - 1) FLAT_SEGMENTS.push(seg);
+      } else if (road.isBridge || isMarkedViaduct) {
         BRIDGE_SEGMENTS.push(seg);
       } else {
         GROUND_SEGMENTS.push(seg);
@@ -126,23 +155,84 @@ function buildRoadSegments(): void {
 
 buildRoadSegments();
 
-// A grid triangle can cross two road corridors. Keep the lower cut when
-// they overlap, even when the elevated centerline is nearer to the vertex.
-const cuts = [...FLAT_SEGMENTS, ...BRIDGE_SEGMENTS].map(seg => {
-  const radius = getRoadShoulderHalfWidth(seg.road) + 11;
-  const margin = radius + ROAD_BLEND_WIDTH;
-  return { seg, radius, left: Math.min(seg.ax, seg.bx) - margin,
-    right: Math.max(seg.ax, seg.bx) + margin, north: Math.min(seg.az, seg.bz) - margin,
-    south: Math.max(seg.az, seg.bz) + margin };
-});
+// Spatial indexes keep the much denser road network cheap to query.
+const INDEX_CELL = 64;
+const INDEX_MIN = -WORLD_HALF_SIZE - 40;
+const INDEX_COLS = Math.ceil((WORLD_HALF_SIZE * 2 + 80) / INDEX_CELL) + 1;
 
-function closestPointOnSegments(x: number, z: number, list: Segment2D[], minY = -Infinity, maxY = Infinity) {
+function cellKey(cx: number, cz: number): number {
+  return cz * INDEX_COLS + cx;
+}
+
+interface SegmentIndex {
+  cells: Map<number, Segment2D[]>;
+  all: Segment2D[];
+}
+
+function buildSegmentIndex(segments: Segment2D[]): SegmentIndex {
+  const cells = new Map<number, Segment2D[]>();
+  for (const seg of segments) {
+    const minX = Math.min(seg.ax, seg.bx) - 0.01;
+    const maxX = Math.max(seg.ax, seg.bx) + 0.01;
+    const minZ = Math.min(seg.az, seg.bz) - 0.01;
+    const maxZ = Math.max(seg.az, seg.bz) + 0.01;
+    const x0 = Math.max(0, Math.floor((minX - INDEX_MIN) / INDEX_CELL));
+    const x1 = Math.min(INDEX_COLS - 1, Math.floor((maxX - INDEX_MIN) / INDEX_CELL));
+    const z0 = Math.max(0, Math.floor((minZ - INDEX_MIN) / INDEX_CELL));
+    const z1 = Math.min(INDEX_COLS - 1, Math.floor((maxZ - INDEX_MIN) / INDEX_CELL));
+    for (let cz = z0; cz <= z1; cz++) {
+      for (let cx = x0; cx <= x1; cx++) {
+        const key = cellKey(cx, cz);
+        const list = cells.get(key);
+        if (list) list.push(seg);
+        else cells.set(key, [seg]);
+      }
+    }
+  }
+  return { cells, all: segments };
+}
+
+const FLAT_INDEX = buildSegmentIndex(FLAT_SEGMENTS);
+const BRIDGE_INDEX = buildSegmentIndex(BRIDGE_SEGMENTS);
+const TUNNEL_INDEX = buildSegmentIndex(TUNNEL_SEGMENTS);
+
+function indexCandidates(index: SegmentIndex, x: number, z: number): Segment2D[] | null {
+  const cx = Math.floor((x - INDEX_MIN) / INDEX_CELL);
+  const cz = Math.floor((z - INDEX_MIN) / INDEX_CELL);
+  if (cx < 0 || cz < 0 || cx >= INDEX_COLS || cz >= INDEX_COLS) return index.all;
+  const out: Segment2D[] = [];
+  let any = false;
+  for (let dz = -1; dz <= 1; dz++) {
+    for (let dx = -1; dx <= 1; dx++) {
+      const list = index.cells.get(cellKey(cx + dx, cz + dz));
+      if (list) {
+        any = true;
+        out.push(...list);
+      }
+    }
+  }
+  return any ? out : null;
+}
+
+const SEGMENT_INDEX = new Map<Segment2D[], SegmentIndex>([
+  [FLAT_SEGMENTS, FLAT_INDEX],
+  [BRIDGE_SEGMENTS, BRIDGE_INDEX],
+  [TUNNEL_SEGMENTS, TUNNEL_INDEX],
+]);
+
+function closestPointOnSegments(
+  x: number, z: number, list: Segment2D[], minY = -Infinity, maxY = Infinity,
+  preferY?: number,
+) {
+  const index = SEGMENT_INDEX.get(list);
+  const candidates = index ? indexCandidates(index, x, z) : list;
+  let bestScore = Infinity;
   let bestDistSq = Infinity;
   let bestY = 0;
   let bestSeg: Segment2D | null = null;
-
-  for (let i = 0; i < list.length; i++) {
-    const s = list[i];
+  if (!candidates) return { dist: Infinity, y: 0, seg: null };
+  for (let i = 0; i < candidates.length; i++) {
+    const s = candidates[i];
     if (s.lenSq < 1e-6) continue;
     let t = ((x - s.ax) * s.dx + (z - s.az) * s.dz) / s.lenSq;
     if (t < 0) t = 0;
@@ -150,27 +240,39 @@ function closestPointOnSegments(x: number, z: number, list: Segment2D[], minY = 
     const px = s.ax + t * s.dx;
     const pz = s.az + t * s.dz;
     const distSq = (x - px) * (x - px) + (z - pz) * (z - pz);
-    if (distSq < bestDistSq) {
-      const y = s.ay + t * (s.by - s.ay);
-      if (y < minY || y > maxY) continue;
+    const y = s.ay + t * (s.by - s.ay);
+    if (y < minY || y > maxY) continue;
+    const score = preferY === undefined
+      ? distSq
+      : Math.sqrt(distSq) + 0.55 * Math.abs(y - preferY);
+    if (score < bestScore) {
+      bestScore = score;
       bestDistSq = distSq;
       bestY = y;
       bestSeg = s;
     }
   }
-  return {
-    dist: Math.sqrt(bestDistSq),
-    y: bestY,
-    seg: bestSeg,
-  };
+  return { dist: Math.sqrt(bestDistSq), y: bestY, seg: bestSeg };
 }
+
+const cuts = [...FLAT_SEGMENTS, ...BRIDGE_SEGMENTS].map((seg) => {
+  const radius = getRoadShoulderHalfWidth(seg.road) + 11;
+  const margin = radius + ROAD_BLEND_WIDTH;
+  return {
+    seg, radius,
+    left: Math.min(seg.ax, seg.bx) - margin,
+    right: Math.max(seg.ax, seg.bx) + margin,
+    north: Math.min(seg.az, seg.bz) - margin,
+    south: Math.max(seg.az, seg.bz) + margin,
+  };
+});
 
 export function smoothstep(edge0: number, edge1: number, x: number): number {
   const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
   return t * t * (3 - 2 * t);
 }
 
-// 主河流（婺江）中心线：西流主干的近似插值（船只与旧代码用）
+// 主河道在 x 方向的中心线（船只与旧代码用）
 export function getRiverCenterZ(x: number): number {
   const pts = RIVER_PATHS[0].pts;
   if (x <= pts[0][0]) return pts[0][1];
@@ -185,15 +287,14 @@ export function getRiverCenterZ(x: number): number {
   return pts[pts.length - 1][1];
 }
 
-// 三江水系最近点查询：返回到最近河段的距离、有效半宽（含汇流处拓宽）与最近点
+// 三江水系最近点查询
 export function riverNetworkNearest(
-  x: number,
-  z: number,
+  x: number, z: number,
 ): { dist: number; halfWidth: number; px: number; pz: number } {
   let best = Infinity;
   let px = 0;
   let pz = 0;
-  let baseWidth = 46;
+  let baseWidth = 22;
   for (const path of RIVER_PATHS) {
     for (let i = 0; i < path.pts.length - 1; i++) {
       const [ax, az] = path.pts[i];
@@ -212,151 +313,101 @@ export function riverNetworkNearest(
         best = dSq;
         px = cx;
         pz = cz;
-        baseWidth = path.width;
+        baseWidth = path.width * 0.5;
       }
     }
   }
   const dist = Math.sqrt(best);
-  // 三江汇流处江面拓宽（燕尾洲一带）
   const toConfluence = Math.hypot(x - CONFLUENCE.x, z - CONFLUENCE.z);
-  const boost = 20 * (1 - smoothstep(70, 240, toConfluence));
+  const boost = 14 * (1 - smoothstep(60, 220, toConfluence));
   return { dist, halfWidth: baseWidth + boost, px, pz };
 }
 
-export function isOnSandbarIsland(x: number, z: number): number {
-  // 燕尾洲原型三角沙洲（三江汇流处）
-  const dx = (x - CONFLUENCE.x) / 92;
-  const dz = (z - CONFLUENCE.z) / 38;
-  const r2 = dx * dx + dz * dz;
-  return 1 - smoothstep(0.65, 1.08, r2);
+// 旧版燕尾洲沙洲已并入新三江口，不再单独立洲。
+export function isOnSandbarIsland(_x: number, _z: number): number {
+  return 0;
+}
+
+function carveLake(
+  h: number, x: number, z: number, lake: { x: number; z: number; rx: number; rz: number; waterY: number },
+  bedDepth: number, rim = false,
+): number {
+  const ex = (x - lake.x) / lake.rx;
+  const ez = (z - lake.z) / lake.rz;
+  const e = Math.sqrt(ex * ex + ez * ez);
+  if (e >= 1.38) return h;
+  if (rim) {
+    const ring = smoothstep(0.86, 1.02, e) * (1 - smoothstep(1.06, 1.32, e));
+    h = Math.max(h, lake.waterY + 2.4 * ring);
+  }
+  const factor = 1 - smoothstep(0.84, 1.06, e);
+  const bed = lake.waterY - bedDepth + e * 3.5;
+  return h * (1 - factor) + bed * factor;
 }
 
 // 未加道路压平前的自然地貌高程
 export function getRawNaturalHeight(x: number, z: number): number {
-  let h = 0.2;
+  let h = getDemHeight(x, z);
 
-  // 1. 盆地外围环山：北金华山、南南山、东西远山壁障
-  // 北山从城北约 z=-190 开始抬升，至 z=-400 成形；给江北城郊与旧驿铁路留出缓坡。
-  const northMount = smoothstep(-190, -400, z);
-  const plateauNoise =
-    Math.sin(x * 0.011) * 3.8 +
-    Math.cos(z * 0.013) * 3.2 +
-    Math.sin((x + z) * 0.022) * 1.9;
-  h += northMount * (31.0 + plateauNoise);
-
-  // 南山山脉（湖海塘以南到仙源湖一带渐起）
-  const southMount = smoothstep(560, 900, z);
-  const southNoise =
-    Math.sin(x * 0.012) * 4.5 +
-    Math.cos(z * 0.016) * 3.5 +
-    Math.sin((x + z) * 0.021) * 2.2;
-  h += southMount * (30.0 + southNoise);
-
-  // 远景外圈环山壁障
-  const edgeDistX = Math.max(0, Math.abs(x) - 860) / 260;
-  const edgeDistZ = Math.max(0, z - 820) / 260;
-  const edgeDistNorth = Math.max(0, -860 - z) / 240;
-  h += (edgeDistX * edgeDistX * 56 + edgeDistZ * edgeDistZ * 48 + edgeDistNorth * edgeDistNorth * 60);
-
-  // 2. 玉簪孤峰（尖峰山原型：拔地而起的火山岩孤峰）
-  const peakDx = x - 245;
-  const peakDz = z + 450;
-  const peakDist = Math.sqrt(peakDx * peakDx + peakDz * peakDz);
-  if (peakDist < 190) {
-    const t = 1 - peakDist / 190;
-    h += Math.pow(t, 1.75) * 105;
+  // 1. 北岚山隧道上方的山脊与西侧快速路隧道上方的鞍丘
+  const tunnelMidZ = (TUNNEL_CONFIG.startZ + TUNNEL_CONFIG.endZ) * 0.5;
+  const ridge = Math.max(0, 1 - Math.abs(z - tunnelMidZ) / 34) *
+    Math.max(0, 1 - Math.abs(x - TUNNEL_CONFIG.centerX) / 40);
+  if (ridge > 0) {
+    h = Math.max(h, 90 + ridge * 11);
   }
-
-  // 3. 卧舟水洞上方山脊隆起（确保山体盖过隧道顶部）
-  if (x > 125 && x < 210 && z > -325 && z < -140) {
-    const tx = 1 - smoothstep(10, 42, Math.abs(x - TUNNEL_CONFIG.centerX));
-    const tz = smoothstep(-142, -170, z) * smoothstep(-322, -295, z);
-    h = Math.max(h, 24 + tx * tz * 28);
-  }
-
-  // 4. 山顶瑶镜湖盆地削低与四周自然山堤围拢（防止水面边缘悬空）
-  const lakeDx = x - LAKE_CENTER.x;
-  const lakeDz = z - LAKE_CENTER.z;
-  const lakeDist = Math.sqrt(lakeDx * lakeDx + lakeDz * lakeDz);
-  if (lakeDist < LAKE_RADIUS + 42) {
-    // 先保证湖岸外圈形成天然山岭堤坝托住湖面
-    const rimRing =
-      smoothstep(LAKE_RADIUS - 10, LAKE_RADIUS + 10, lakeDist) *
-      (1 - smoothstep(LAKE_RADIUS + 14, LAKE_RADIUS + 42, lakeDist));
-    h = Math.max(h, LAKE_WATER_Y + 2.4 * rimRing);
-
-    const lakeFactor = 1 - smoothstep(LAKE_RADIUS - 16, LAKE_RADIUS + 10, lakeDist);
-    const lakeBed = 24.4 + (lakeDist / LAKE_RADIUS) * 4.5;
-    h = h * (1 - lakeFactor) + lakeBed * lakeFactor;
-  }
-
-  // 5. 西南赤壁丹崖丘陵与玄石台地（收窄东缘，给二环南高架落地/西山隧道引道让出坡脚）
-  const swDx = x + 510;
-  const swDz = z - 385;
-  const swDist = Math.sqrt(swDx * swDx + swDz * swDz);
-  if (swDist < 132) {
-    const swFactor = 1 - smoothstep(45, 132, swDist);
-    h += swFactor * (9.5 + Math.sin(x * 0.04) * 2.4 + Math.cos(z * 0.038) * 2.2);
-  }
-
-  // 6. 西北太极棋坪村微丘缓坡
-  const nwDx = x + 455;
-  const nwDz = z + 185;
-  const nwDist = Math.sqrt(nwDx * nwDx + nwDz * nwDz);
-  if (nwDist < 120) {
-    const flatten = 1 - smoothstep(48, 120, nwDist);
-    h = h * (1 - flatten) + 1.2 * flatten;
-  }
-
-  // 7. 三江水系河道挖掘（东阳江 + 武义江在燕尾洲汇成婺江西流）
-  {
-    const rn = riverNetworkNearest(x, z);
-    const islandMask = isOnSandbarIsland(x, z);
-    const riverCarve =
-      (1 - smoothstep(rn.halfWidth - 10, rn.halfWidth + 18, rn.dist)) * (1 - islandMask * 0.96);
-    if (riverCarve > 0.001) {
-      const bedDepth = -4.6;
-      h = h * (1 - riverCarve) + bedDepth * riverCarve;
-    }
-  }
-
-  // 8. 湖海塘（城南大湖，椭圆碗状洼地，水面即主水面平面）
-  {
-    const hx = (x - HUHAITANG.x) / HUHAITANG.rx;
-    const hz = (z - HUHAITANG.z) / HUHAITANG.rz;
-    const e = Math.sqrt(hx * hx + hz * hz);
-    if (e < 1.3) {
-      const lakeFactor = 1 - smoothstep(0.94, 1.22, e);
-      h = h * (1 - lakeFactor) + -3.8 * lakeFactor;
-    }
-  }
-
-  // 9. 仙源湖水库（南山山间）：环湖山堤托住海拔水面
-  {
-    const xrDx = x - XIANYUAN_LAKE.x;
-    const xrDz = z - XIANYUAN_LAKE.z;
-    const xrDist = Math.sqrt(xrDx * xrDx + xrDz * xrDz);
-    if (xrDist < XIANYUAN_LAKE.radius + 46) {
-      const rimRing =
-        smoothstep(XIANYUAN_LAKE.radius - 10, XIANYUAN_LAKE.radius + 8, xrDist) *
-        (1 - smoothstep(XIANYUAN_LAKE.radius + 12, XIANYUAN_LAKE.radius + 46, xrDist));
-      h = Math.max(h, XIANYUAN_LAKE.waterY + 2.4 * rimRing);
-      const lakeFactor = 1 - smoothstep(XIANYUAN_LAKE.radius - 16, XIANYUAN_LAKE.radius + 8, xrDist);
-      const lakeBed = XIANYUAN_LAKE.waterY - 1.6 + (xrDist / XIANYUAN_LAKE.radius) * 3.5;
-      h = h * (1 - lakeFactor) + lakeBed * lakeFactor;
-    }
-  }
-
-  // 10. 西山隧道上方的鞍状山丘（埋住二环西山隧道洞身；南口外留出引道）
   {
     const wtDx = (x - WEST_TUNNEL.x) * 0.85;
     const wtDz = (z - (WEST_TUNNEL.start + WEST_TUNNEL.end) / 2) * 0.8;
     const wtDist = Math.sqrt(wtDx * wtDx + wtDz * wtDz);
     if (wtDist < 76) {
       const t = 1 - smoothstep(0, 72, wtDist);
-      h = Math.max(h, 0.2 + t * 26);
+      h = Math.max(h, 0.2 + t * 24);
     }
   }
+
+  // 2. 西南丹霞台地与西北古村缓坡（周边卫星奇观）
+  {
+    const swDx = x + 830;
+    const swDz = z - 660;
+    const swDist = Math.sqrt(swDx * swDx + swDz * swDz);
+    if (swDist < 150) {
+      const swFactor = 1 - smoothstep(55, 150, swDist);
+      h += swFactor * (8.5 + Math.sin(x * 0.04) * 2.2 + Math.cos(z * 0.038) * 2.0);
+    }
+  }
+  {
+    const nwDx = x + 830;
+    const nwDz = z + 560;
+    const nwDist = Math.sqrt(nwDx * nwDx + nwDz * nwDz);
+    if (nwDist < 130) {
+      const flatten = 1 - smoothstep(52, 130, nwDist);
+      h = h * (1 - flatten) + 2.0 * flatten;
+    }
+  }
+
+  // 3. 三江水系河道
+  {
+    const rn = riverNetworkNearest(x, z);
+    const islandMask = isOnSandbarIsland(x, z);
+    const riverCarve =
+      (1 - smoothstep(rn.halfWidth - 8, rn.halfWidth + 16, rn.dist)) * (1 - islandMask * 0.96);
+    if (riverCarve > 0.001) {
+      h = h * (1 - riverCarve) + -4.6 * riverCarve;
+    }
+  }
+
+  // 4. 三座湖：城南栖鹭湖、北岚瑶镜天湖、西南云岫水库
+  h = carveLake(h, x, z, {
+    x: HUHAITANG.x, z: HUHAITANG.z, rx: HUHAITANG.rx, rz: HUHAITANG.rz, waterY: HUHAITANG.waterY,
+  }, 1.8, false);
+  h = carveLake(h, x, z, {
+    x: LAKE_CENTER.x, z: LAKE_CENTER.z, rx: LAKE_RX, rz: LAKE_RZ, waterY: LAKE_WATER_Y,
+  }, 1.5, true);
+  h = carveLake(h, x, z, {
+    x: XIANYUAN_LAKE.x, z: XIANYUAN_LAKE.z, rx: XIANYUAN_LAKE.radius,
+    rz: XIANYUAN_LAKE.radius, waterY: XIANYUAN_LAKE.waterY,
+  }, 1.6, true);
 
   return h;
 }
@@ -365,11 +416,6 @@ export function getRawNaturalHeight(x: number, z: number): number {
 export function getTerrainHeight(x: number, z: number): number {
   let h = getRawNaturalHeight(x, z);
 
-  // 压平地面公路并形成平滑路肩／山体切坡：
-  // 路肩外再平 ROAD_FLAT_EXTRA 米，并把河床/路面之下压低 ROAD_BED_DROP；路面的实体由连续路面网格覆盖。
-  // 这样即使在陡坡上，地形三角面也不会顶穿路面，路肩外的边坡再缓缓回接自然地形。
-  // 注：这段路基槽保留给地形网格的粗三角面净空；物理贴地采样在路缘外另用
-  // ROAD_APRON_WIDTH 的缓坡裙带过渡（见 sampleDrivingSurface），因此不会再出现 0.3m 台阶弹跳。
   const nearest = closestPointOnSegments(x, z, FLAT_SEGMENTS);
   if (nearest.seg) {
     const flatHalf = getRoadShoulderHalfWidth(nearest.seg.road) + ROAD_FLAT_EXTRA;
@@ -400,11 +446,10 @@ export function getRampElevation(x: number, z: number): { onRamp: boolean; y: nu
     const dz = z - r.z;
     const sin = Math.sin(r.headingRad);
     const cos = Math.cos(r.headingRad);
-    // localForward along heading, localRight perpendicular
     const fwd = dx * sin + dz * cos;
     const right = dx * cos - dz * sin;
     if (Math.abs(right) <= r.width * 0.52 && fwd >= -r.length * 0.5 && fwd <= r.length * 0.5) {
-      const t = (fwd + r.length * 0.5) / r.length; // 0..1
+      const t = (fwd + r.length * 0.5) / r.length;
       return {
         onRamp: true,
         y: r.baseY + Math.pow(t, 1.2) * r.height,
@@ -429,7 +474,7 @@ export function sampleDrivingSurface(
   z: number,
   currentY: number,
   isWinter: boolean,
-  isSpring: boolean
+  isSpring: boolean,
 ): DrivingSurfaceSample {
   const terrainY = getTerrainHeight(x, z);
 
@@ -454,13 +499,11 @@ export function sampleDrivingSurface(
     return baseTop - style.shoulderDrop * t;
   }
 
-  // 2. 判定隧道内部通道与洞外引道（如果在洞口高度范围以下，则行驶于隧道底板）
+  // 2. 隧道内部通道与洞外引道
   const tunnelSeg = closestPointOnSegments(x, z, TUNNEL_SEGMENTS, currentY - 7.5, currentY + 1.2);
   if (tunnelSeg.seg) {
     const road = tunnelSeg.seg.road;
     const shoulderHalf = getRoadShoulderHalfWidth(road);
-    // At a portal end cap, favor the actual connecting ramp over the end
-    // point of the tunnel if the car is already climbing the ramp.
     const nearFloor = tunnelSeg.dist < 0.5 || Math.abs(tunnelSeg.y - currentY) < 0.45;
     if (tunnelSeg.dist <= shoulderHalf + 0.05 && (nearFloor || terrainY > tunnelSeg.y + 1)) {
       const top = tunnelSeg.y + getRoadTopOffset(road);
@@ -482,18 +525,22 @@ export function sampleDrivingSurface(
     }
   }
 
-  // 3. 判定跨江桥梁（赤龙飞渡 / 济川古渡桥）
-  // An overpass above the suspension travel must not pull cars off the lower road.
-  const groundSeg = closestPointOnSegments(x, z, GROUND_SEGMENTS);
-  const bridgeSeg = closestPointOnSegments(x, z, BRIDGE_SEGMENTS, -Infinity, currentY + 1.2);
+  // 3. 跨江与高架桥梁
+  // Prefer the ground corridor on the car's current level; a road crossing
+  // below/above an overpass must not steal the car onto another layer.
+  const groundNear = closestPointOnSegments(x, z, GROUND_SEGMENTS, currentY - 5, currentY + 5, currentY);
+  const groundSeg = groundNear.seg
+    ? groundNear
+    : closestPointOnSegments(x, z, GROUND_SEGMENTS);
+  const bridgeSeg = closestPointOnSegments(x, z, BRIDGE_SEGMENTS, -Infinity, currentY + 1.2, currentY);
   if (bridgeSeg.seg) {
     const road = bridgeSeg.seg.road;
     const shoulderHalf = getRoadShoulderHalfWidth(road);
     if (bridgeSeg.dist <= shoulderHalf + 0.05) {
       const top = bridgeSeg.y + getRoadTopOffset(road);
-      const onApproach = groundSeg.seg && groundSeg.dist < bridgeSeg.dist &&
-        groundSeg.dist <= getRoadShoulderHalfWidth(groundSeg.seg.road) &&
-        Math.abs(groundSeg.y - currentY) < Math.abs(bridgeSeg.y - currentY);
+      const onApproach = !!groundSeg.seg &&
+        groundSeg.dist <= getRoadShoulderHalfWidth(groundSeg.seg.road) + 0.05 &&
+        Math.abs(groundSeg.y - currentY) <= Math.abs(bridgeSeg.y - currentY);
       if (!onApproach) {
         return {
           groundY: shoulderGroundY(road, bridgeSeg.dist, top),
@@ -506,7 +553,7 @@ export function sampleDrivingSurface(
     }
   }
 
-  // 4. 判定普通公路、城市街道、高速、山路与土路（含路肩；地面高度取路面而非下方地形）
+  // 4. 普通公路、城市街道、高速、山路与土路
   if (groundSeg.seg) {
     const road = groundSeg.seg.road;
     const shoulderHalf = getRoadShoulderHalfWidth(road);
@@ -525,8 +572,6 @@ export function sampleDrivingSurface(
         onBridge: false,
       };
     }
-    // 路缘外的护坡裙带：从路肩外缘平滑落到地形切槽，避免 0.3m 垂直台阶
-    // 被物理层当成坡度换算成起跳速度。视觉上由 roadMesh 的 verge 裙带同步绘制。
     const apronStart = shoulderHalf + 0.05;
     const apronEnd = apronStart + ROAD_APRON_WIDTH;
     if (groundSeg.dist <= apronEnd) {
@@ -548,19 +593,20 @@ export function sampleDrivingSurface(
     }
   }
 
-  // 5. 判定山顶瑶镜湖（冬季冰封 / 其他季节浅水）
-  const ldx = x - LAKE_CENTER.x;
-  const ldz = z - LAKE_CENTER.z;
-  if (ldx * ldx + ldz * ldz < (LAKE_RADIUS - 2) * (LAKE_RADIUS - 2) && terrainY < LAKE_WATER_Y - 0.15) {
-    if (isWinter) {
-      return {
-        groundY: LAKE_WATER_Y,
-        surface: 'ice',
-        roadName: '瑶镜冰封湖面',
-        inTunnel: false,
-        onBridge: false,
-      };
-    } else {
+  // 5. 山顶瑶镜湖（冬季冰封 / 其他季节浅水）
+  {
+    const ex = (x - LAKE_CENTER.x) / LAKE_RX;
+    const ez = (z - LAKE_CENTER.z) / LAKE_RZ;
+    if (ex * ex + ez * ez < 0.97 && terrainY < LAKE_WATER_Y - 0.15) {
+      if (isWinter) {
+        return {
+          groundY: LAKE_WATER_Y,
+          surface: 'ice',
+          roadName: '瑶镜冰封湖面',
+          inTunnel: false,
+          onBridge: false,
+        };
+      }
       return {
         groundY: Math.max(terrainY, LAKE_WATER_Y - 1.15),
         surface: 'water',
@@ -571,7 +617,7 @@ export function sampleDrivingSurface(
     }
   }
 
-  // 6. 判定三江主河道浅水涉水
+  // 6. 三江主河道浅水涉水
   if (terrainY < WATER_LEVEL - 0.1) {
     return {
       groundY: Math.max(terrainY, WATER_LEVEL - 1.1),
@@ -584,7 +630,7 @@ export function sampleDrivingSurface(
   // 7. 山野草地/雪地
   let offroadSurface: SurfaceType = 'grass';
   if (isWinter && terrainY > 8) offroadSurface = 'snow';
-  else if (x < -300 && z > 200) offroadSurface = 'dirt';
+  else if (x < -500 && z > 350) offroadSurface = 'dirt';
 
   return {
     groundY: terrainY,
@@ -609,7 +655,7 @@ export function getSurfaceLabel(surface: SurfaceType): string {
     case 'ice':
       return '瑶镜寒冰';
     case 'snow':
-      return '北岭霜雪';
+      return '北岚霜雪';
     case 'water':
       return '江溪涉水';
     default:
@@ -620,3 +666,6 @@ export function getSurfaceLabel(surface: SurfaceType): string {
 export function getTerrainMeshBounds(): number {
   return WORLD_HALF_SIZE;
 }
+
+// Keeps the compiler honest if a lake definition is ever renamed.
+void CITY_LAKES;

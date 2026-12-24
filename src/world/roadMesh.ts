@@ -92,6 +92,26 @@ for (const road of ROADS) {
   }
 }
 
+// 路口裁剪用的空间网格：数百条道路不再让每个路面片段遍历全部路段。
+const CLIP_CELL = 32;
+const CLIP_MIN = -1100;
+const CLIP_COLS = Math.ceil(2200 / CLIP_CELL) + 2;
+const CLIP_GRID = new Map<number, ClipSeg[]>();
+for (const seg of CLIP_SEGS) {
+  const x0 = Math.max(0, Math.floor((seg.minX - CLIP_MIN) / CLIP_CELL));
+  const x1 = Math.min(CLIP_COLS - 1, Math.floor((seg.maxX - CLIP_MIN) / CLIP_CELL));
+  const z0 = Math.max(0, Math.floor((seg.minZ - CLIP_MIN) / CLIP_CELL));
+  const z1 = Math.min(CLIP_COLS - 1, Math.floor((seg.maxZ - CLIP_MIN) / CLIP_CELL));
+  for (let cz = z0; cz <= z1; cz++) {
+    for (let cx = x0; cx <= x1; cx++) {
+      const key = cz * CLIP_COLS + cx;
+      const list = CLIP_GRID.get(key);
+      if (list) list.push(seg);
+      else CLIP_GRID.set(key, [seg]);
+    }
+  }
+}
+
 function inOtherCarriageway(
   self: RoadDefinition,
   x: number,
@@ -99,7 +119,11 @@ function inOtherCarriageway(
   y: number,
   extra = 0.12,
 ): boolean {
-  for (const s of CLIP_SEGS) {
+  const cx = Math.floor((x - CLIP_MIN) / CLIP_CELL);
+  const cz = Math.floor((z - CLIP_MIN) / CLIP_CELL);
+  const list = CLIP_GRID.get(cz * CLIP_COLS + cx);
+  if (!list) return false;
+  for (const s of list) {
     if (s.road === self) continue;
     if (x < s.minX || x > s.maxX || z < s.minZ || z > s.maxZ) continue;
     let t = ((x - s.ax) * s.dx + (z - s.az) * s.dz) / s.lenSq;
@@ -407,8 +431,7 @@ function buildOneRoad(
     );
 
     // Close the underside so the lower road sees a deck between the side skirts.
-    if (road.isBridge || road.bridgeFrom?.includes(i) || style.kind === 'bridge' ||
-        (road.id === 'city_ring' && nodes[i].x === 225 && nodes[j].x === 225 && ya + yb > 4)) {
+    if (road.isBridge || road.bridgeFrom?.includes(i) || style.kind === 'bridge') {
       const base = drop + skirtDepth;
       buffers.concreteSkirt.addQuad(
         pointAt(road, frames, i, outer, ya - base),
@@ -466,8 +489,7 @@ function buildOneRoad(
     const isBridgeSeg =
       road.isBridge ||
       road.isTunnel ||
-      (road.bridgeFrom ?? []).includes(i) ||
-      (road.id === 'city_ring' && nodes[i].x === 225 && nodes[j].x === 225 && ya + yb > 4);
+      (road.bridgeFrom ?? []).includes(i);
     if (!isBridgeSeg) {
       const apronPieces = Math.max(1, Math.ceil(segLen / 3));
       const sideVertices = 2; // 两段横向裙带近似 smoothstep 曲线

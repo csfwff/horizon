@@ -18,14 +18,17 @@ export const vehicleBounds = {
   offroad: { rx: 1.27, rz: 2.26 },
 } satisfies Record<VehicleSpec['bodyStyle'], { rx: number; rz: number }>;
 
-const corridors = ROADS.filter(r => r.isTunnel || r.id === 'red_bridge' || r.id === 'shuanglong_bridge')
-  .map(r => ({
-    x: r.nodes[1].x,
-    z0: r.tunnelRange?.[0] ?? (r.id === 'red_bridge' ? -38 : -22),
-    z1: r.tunnelRange?.[1] ?? (r.id === 'red_bridge' ? 108 : 132),
-    half: r.width / 2,
-    tunnel: !!r.isTunnel,
-  }));
+const corridors = ROADS.filter(r => r.isTunnel || r.id === 'red_bridge')
+  .map(r => {
+    const zs = r.nodes.map(node => node.z);
+    return {
+      x: r.nodes[1].x,
+      z0: Math.min(...zs),
+      z1: Math.max(...zs),
+      half: r.width / 2,
+      tunnel: !!r.isTunnel,
+    };
+  });
 
 // Preserve the controller's single handling step. Only split translation so a
 // fast car cannot cross a wall or a narrow train carriage between contacts.

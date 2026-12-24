@@ -1,13 +1,18 @@
 import * as THREE from 'three';
 import { birchTrunk, broadleafCrown, createBarkTexture, createLeafClusterTexture, meadowPatch, pineCrown } from './vegetation';
 import {
+  ANCHORS,
   BARN_FINDS,
+  CONFLUENCE,
   HUHAITANG,
   LAKE_CENTER,
   LAKE_RADIUS,
+  LAKE_RX,
+  LAKE_RZ,
   LAKE_WATER_Y,
   PR_STUNTS,
   RACE_CHECKPOINTS,
+  RIVER_PATHS,
   ROADS,
   TUNNEL_CONFIG,
   WEST_TUNNEL,
@@ -16,6 +21,7 @@ import {
   XIANYUAN_LAKE,
 } from '../data/worldConfig';
 import { SEASONS } from '../data/vehicles';
+import { CITY_FARMLAND } from '../data/cityWorld';
 import type { RaceCheckpoint, SeasonConfig, SeasonId } from '../types/game';
 import {
   getRiverCenterZ,
@@ -23,11 +29,12 @@ import {
   isOnSandbarIsland,
   riverNetworkNearest,
   sampleDrivingSurface,
+  smoothstep,
   STUNT_RAMPS,
 } from './terrain';
 import { buildRoadNetworkMeshes, type RoadMaterials } from './roadMesh';
 import { getRoadClearHalfWidth, getRoadStyle, getRoadTopOffset } from './roadStyle';
-import { buildJinhuaStructures } from './jinhuaDistrict';
+import { buildCityStructures } from './cityDistrict';
 import { alleys, huts, markets, palace, pagodaSite, pavilion, pillars, solids, viaductPiers, station as stationSite, village } from './sites';
 
 export interface WorldHandles {
@@ -41,6 +48,7 @@ export interface WorldHandles {
     checkpoints?: RaceCheckpoint[],
   ) => void;
   setBarnDiscovered: (barnId: string) => void;
+  setStuntMarkersVisible: (visible: boolean) => void;
 }
 
 interface AtmosphereState {
@@ -491,13 +499,13 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
       floorEndY: TUNNEL_CONFIG.floorEndY,
     },
     {
-      // 二环快速路 · 西山隧道
+      // 快速环路 · 栖霞隧道
       centerX: WEST_TUNNEL.x,
       halfSpan: 11.6,
       zStart: WEST_TUNNEL.start - 2,
       zEnd: WEST_TUNNEL.end + 2,
-      floorStartY: 0.2,
-      floorEndY: 0.2,
+      floorStartY: WEST_TUNNEL.floor,
+      floorEndY: WEST_TUNNEL.floor,
     },
   ];
   finalTerrainGeo.computeVertexNormals();
@@ -532,6 +540,47 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
   scene.add(terrainMesh);
 
   const terrainColorCache = new Map<SeasonId, Float32Array>();
+  const triCount = vertexCount / 3;
+  const farmlandMask = new Int16Array(triCount).fill(-1);
+  const farmlandPolys = CITY_FARMLAND.map((field) => {
+    let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+    for (const [px, pz] of field.pts) {
+      minX = Math.min(minX, px); maxX = Math.max(maxX, px);
+      minZ = Math.min(minZ, pz); maxZ = Math.max(maxZ, pz);
+    }
+    return { idx: field.idx, pts: field.pts, minX, maxX, minZ, maxZ };
+  });
+  const pointInPolygon = (x: number, z: number, pts: number[][]): boolean => {
+    let inside = false;
+    for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+      const xi = pts[i][0], zi = pts[i][1];
+      const xj = pts[j][0], zj = pts[j][1];
+      if ((zi > z) !== (zj > z) && x < (xj - xi) * (z - zi) / (zj - zi) + xi) {
+        inside = !inside;
+      }
+    }
+    return inside;
+  };
+  for (let tri = 0; tri < triCount; tri++) {
+    const i0 = tri * 3;
+    const x = (posAttr.getX(i0) + posAttr.getX(i0 + 1) + posAttr.getX(i0 + 2)) / 3;
+    const z = (posAttr.getZ(i0) + posAttr.getZ(i0 + 1) + posAttr.getZ(i0 + 2)) / 3;
+    for (const field of farmlandPolys) {
+      if (x < field.minX || x > field.maxX || z < field.minZ || z > field.maxZ) continue;
+      if (pointInPolygon(x, z, field.pts)) {
+        farmlandMask[tri] = field.idx;
+        break;
+      }
+    }
+  }
+  // 参考田块的季节色：每块地保留自己的作物倾向，冬季变为浅色茬地/薄雪。
+  const FARM_PALETTES: Record<SeasonId, number[]> = {
+    spring: [0x9ecf72, 0xe1c34c, 0x78a86a, 0xc7d497],
+    summer: [0x3d7746, 0xc0a94f, 0x2e5b3c, 0x5a8c5b],
+    autumn: [0xc4a34b, 0xb27d36, 0x8e9852, 0xd8bd6c],
+    winter: [0xcdd7d4, 0xe3e9e6, 0xb8c3bf, 0xc7d5d3],
+  };
+  const farmlandColors = FARM_PALETTES;
   function computeTerrainColors(season: SeasonConfig): Float32Array {
     const grass = new THREE.Color(season.grassColor);
     const mountainRock = new THREE.Color(season.id === 'winter' ? 0xcad6e0 : 0x4e5c52);
@@ -544,7 +593,7 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
     const fieldPale = grass.clone().offsetHSL(0.045, -0.015, 0.11);
     const temp = new THREE.Color();
     const out = new Float32Array(vertexCount * 3);
-    const triCount = vertexCount / 3;
+    const farmPalette = farmlandColors[season.id];
 
     for (let tri = 0; tri < triCount; tri++) {
       const i0 = tri * 3;
@@ -570,6 +619,18 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
         if (field < 0.26) temp.lerp(fieldWarm, 0.32 * fieldWeight);
         else if (field < 0.5) temp.lerp(fieldCool, 0.3 * fieldWeight);
         else if (field < 0.72) temp.lerp(fieldPale, 0.28 * fieldWeight);
+      }
+
+      // 参考农田：用真实地块多边形覆盖低地草色，保留每块地的作物差异。
+      const farmIdx = farmlandMask[tri];
+      if (farmIdx >= 0) {
+        // 同一块参考农田内部按 48m 条带轮换作物色，读作真实田垄拼布。
+        const band = Math.floor((x * 0.94 - z * 0.34) / 48 + farmIdx * 0.37);
+        const farmColor = new THREE.Color(farmPalette[Math.abs(band) % farmPalette.length]);
+        temp.lerp(farmColor, season.id === 'winter' ? 0.58 : 0.78);
+        // 细小的垄向明暗，让大面积色块不至于读成一整块塑料板。
+        const furrow = Math.sin((x * 0.94 - z * 0.34) * 0.55 + farmIdx * 1.7);
+        temp.multiplyScalar(1 + furrow * 0.035);
       }
 
       // 河岸浅滩沙石
@@ -744,68 +805,96 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
       },
       vertexShader: waterVertex,
       fragmentShader: waterFragment,
+      side: THREE.DoubleSide,
     });
   }
 
   const riverWaterMat = makeWaterMaterial(1);
-  // 三江水系水面：婺江主干 + 东阳江 + 武义江 + 湖海塘（各自矩形贴河道走向，微错高避免共面闪烁）
-  const addWaterPlane = (
+
+  // 沿真实河道中心线生成水面带，避免用矩形水面在江湾处压到岸上。
+  const addRiverRibbon = (river: { pts: [number, number][]; width: number }): void => {
+    const pts = river.pts;
+    if (pts.length < 2) return;
+    const positions: number[] = [];
+    const normals: number[] = [];
+    const indices: number[] = [];
+    for (let i = 0; i < pts.length; i++) {
+      const prev = pts[Math.max(0, i - 1)];
+      const next = pts[Math.min(pts.length - 1, i + 1)];
+      let dx = next[0] - prev[0];
+      let dz = next[1] - prev[1];
+      const len = Math.hypot(dx, dz) || 1;
+      dx /= len;
+      dz /= len;
+      const toConfluence = Math.hypot(pts[i][0] - CONFLUENCE.x, pts[i][1] - CONFLUENCE.z);
+      const boost = 1 + 0.35 * (1 - smoothstep(40, 210, toConfluence));
+      const half = river.width * 0.5 * boost;
+      const nx = -dz;
+      const nz = dx;
+      positions.push(
+        pts[i][0] + nx * half, WATER_LEVEL, pts[i][1] + nz * half,
+        pts[i][0] - nx * half, WATER_LEVEL, pts[i][1] - nz * half,
+      );
+      normals.push(0, 1, 0, 0, 1, 0);
+      if (i > 0) {
+        const a = (i - 1) * 2;
+        const b = i * 2;
+        indices.push(a, b, a + 1, b, b + 1, a + 1);
+      }
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+    geo.setIndex(indices);
+    scene.add(new THREE.Mesh(geo, riverWaterMat));
+  };
+  for (const river of RIVER_PATHS) addRiverRibbon(river);
+
+  // 三座湖面：城南栖鹭湖、北岚瑶镜天湖、西南云岫湖
+  const addLakeSurface = (
     cx: number,
     cz: number,
-    sizeX: number,
-    sizeZ: number,
-    yaw: number,
+    rx: number,
+    rz: number,
     y: number,
-  ): void => {
-    const geo = new THREE.PlaneGeometry(sizeX, sizeZ);
+    material: THREE.Material,
+  ): THREE.Mesh => {
+    const geo = new THREE.CircleGeometry(1, 64);
     geo.rotateX(-Math.PI / 2);
-    const mesh = new THREE.Mesh(geo, riverWaterMat);
+    const mesh = new THREE.Mesh(geo, material);
     mesh.position.set(cx, y, cz);
-    mesh.rotation.y = yaw;
+    mesh.scale.set(rx + 1.2, 1, rz + 1.2);
     scene.add(mesh);
+    return mesh;
   };
-  addWaterPlane(-540, 8, 1140, 190, 0.02, WATER_LEVEL); // 婺江主干（西流）
-  addWaterPlane(570, -76, 1040, 135, 0.215, WATER_LEVEL + 0.02); // 东阳江
-  addWaterPlane(570, 241, 1040, 135, -0.352, WATER_LEVEL + 0.04); // 武义江
-  addWaterPlane(HUHAITANG.x, HUHAITANG.z, 350, 265, 0, WATER_LEVEL); // 湖海塘
+  addLakeSurface(HUHAITANG.x, HUHAITANG.z, HUHAITANG.rx, HUHAITANG.rz, HUHAITANG.waterY, riverWaterMat);
 
-  // 瑶镜湖水面（随冬季结冰变成冰面，半径贴合岸堤内侧）
-  const lakeGeo = new THREE.CircleGeometry(LAKE_RADIUS + 1.5, 56);
-  lakeGeo.rotateX(-Math.PI / 2);
   const lakeMat = makeWaterMaterial(0.52);
-  const lakeMesh = new THREE.Mesh(lakeGeo, lakeMat);
-  lakeMesh.position.set(LAKE_CENTER.x, LAKE_WATER_Y, LAKE_CENTER.z);
-  scene.add(lakeMesh);
-
-  // 仙源湖水库水面（南山山间，同一材质随冬季结冰）
-  const xianyuanGeo = new THREE.CircleGeometry(XIANYUAN_LAKE.radius + 1.5, 48);
-  xianyuanGeo.rotateX(-Math.PI / 2);
-  const xianyuanMesh = new THREE.Mesh(xianyuanGeo, lakeMat);
-  xianyuanMesh.position.set(XIANYUAN_LAKE.x, XIANYUAN_LAKE.waterY, XIANYUAN_LAKE.z);
-  scene.add(xianyuanMesh);
-
-  // 冬季湖岸的环状积雪堤（瑶镜湖 + 仙源湖共用）
-  const snowRingMat = new THREE.MeshStandardMaterial({ color: 0xe6eef4, roughness: 0.92, metalness: 0 });
-  const lakeSnowRing = new THREE.Mesh(
-    new THREE.RingGeometry(LAKE_RADIUS - 3, LAKE_RADIUS + 9, 72),
-    snowRingMat,
+  addLakeSurface(LAKE_CENTER.x, LAKE_CENTER.z, LAKE_RX, LAKE_RZ, LAKE_WATER_Y, lakeMat);
+  addLakeSurface(
+    XIANYUAN_LAKE.x, XIANYUAN_LAKE.z, XIANYUAN_LAKE.radius, XIANYUAN_LAKE.radius,
+    XIANYUAN_LAKE.waterY, lakeMat,
   );
+
+  // 冬季湖岸的环状积雪堤（瑶镜湖 + 云岫湖共用）
+  const snowRingMat = new THREE.MeshStandardMaterial({ color: 0xe6eef4, roughness: 0.92, metalness: 0 });
+  const lakeSnowRing = new THREE.Mesh(new THREE.RingGeometry(0.93, 1.18, 64), snowRingMat);
   lakeSnowRing.rotation.x = -Math.PI / 2;
   lakeSnowRing.position.set(LAKE_CENTER.x, LAKE_WATER_Y + 0.04, LAKE_CENTER.z);
+  lakeSnowRing.scale.set(LAKE_RX, LAKE_RZ, 1);
   lakeSnowRing.visible = false;
   scene.add(lakeSnowRing);
-  const xianyuanSnowRing = new THREE.Mesh(
-    new THREE.RingGeometry(XIANYUAN_LAKE.radius - 3, XIANYUAN_LAKE.radius + 8, 56),
-    snowRingMat,
-  );
+  const xianyuanSnowRing = new THREE.Mesh(new THREE.RingGeometry(0.94, 1.14, 56), snowRingMat);
   xianyuanSnowRing.rotation.x = -Math.PI / 2;
   xianyuanSnowRing.position.set(
-    XIANYUAN_LAKE.x,
+    XIANYUAN_LAKE.x * 0 + XIANYUAN_LAKE.x,
     XIANYUAN_LAKE.waterY + 0.04,
     XIANYUAN_LAKE.z,
   );
+  xianyuanSnowRing.scale.set(XIANYUAN_LAKE.radius, XIANYUAN_LAKE.radius, 1);
   xianyuanSnowRing.visible = false;
   scene.add(xianyuanSnowRing);
+  void LAKE_RADIUS;
 
   // 4. 公路网格与标线生成
   const roadMatAsphalt = new THREE.MeshStandardMaterial({
@@ -898,7 +987,7 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
     scene.add(column);
   }
 
-  // 5. 桥梁工程建筑：赤龙飞渡（燕尾洲红桥）& 济川古渡桥
+  // 5. 桥梁工程建筑：赤龙飞渡（三江洲红桥）
   interface NightGlowEntry {
     material: THREE.MeshStandardMaterial;
     day: number;
@@ -926,8 +1015,8 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
     });
     registerGlow(redSteel, 0.42, 0.03);
 
-    // Match the sloping bridge deck. Keep pier caps below the driving surface.
     const bridge = ROADS.find(road => road.id === 'red_bridge')!;
+    const centerX = bridge.nodes[0].x;
     const lift = getRoadTopOffset(bridge);
     const deckYAt = (z: number) => {
       for (let i = 1; i < bridge.nodes.length; i++) {
@@ -936,21 +1025,26 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
       }
       return bridge.nodes[0].y + lift;
     };
-    // A slender box girder with chamfered edges. Its inner edge stays
-    // outside the full carriageway even at the springing of the arch.
-    const archY = (z: number) => deckYAt(-38) + 29.5 * (1 - ((z - 35) / 73) ** 2);
+    // 拱肋跨度贴合桥面节点，两端落在引桥附近的桥墩上。
+    const northZ = -50;
+    const southZ = 76;
+    const archCenterZ = (northZ + southZ) * 0.5;
+    const archHalf = (southZ - northZ) * 0.5;
+    const archRise = 26;
+    const archBaseY = Math.max(deckYAt(northZ), deckYAt(southZ));
+    const archY = (z: number) => archBaseY + archRise * (1 - ((z - archCenterZ) / archHalf) ** 2);
     const girder = new THREE.Shape();
     const profile = [[-.36,-.51],[-.28,-.6],[.28,-.6],[.36,-.51],
       [.36,.51],[.28,.6],[-.28,.6],[-.36,.51]];
     profile.forEach(([x,y], i) => i ? girder.lineTo(x,y) : girder.moveTo(x,y));
     girder.closePath();
-    // Path lies in the YZ plane. Generate cross sections directly to lock
-    // the narrow axis to X and keep the cables on the web centreline.
-    const archGeo = new THREE.ExtrudeGeometry(girder, { depth: 146, steps: 72, bevelEnabled: false });
+    const archGeo = new THREE.ExtrudeGeometry(girder, {
+      depth: archHalf * 2, steps: 72, bevelEnabled: false,
+    });
     const vertices = archGeo.attributes.position;
     for (let i = 0; i < vertices.count; i++) {
-      const z = vertices.getZ(i) - 38;
-      const slope = -59 * (z - 35) / (73 * 73);
+      const z = vertices.getZ(i) - archHalf + archCenterZ;
+      const slope = -2 * archRise * (z - archCenterZ) / (archHalf * archHalf);
       const dy = vertices.getY(i) * Math.hypot(1, slope);
       vertices.setXYZ(i, vertices.getX(i), archY(z) + dy, z);
     }
@@ -958,10 +1052,10 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
     const offset = bridge.width / 2 + .43;
     for (const side of [-1, 1]) {
       const arch = new THREE.Mesh(archGeo, redSteel);
-      arch.position.x = -20 + side * offset;
+      arch.position.x = centerX + side * offset;
       arch.castShadow = arch.receiveShadow = true;
       group.add(arch);
-      for (const z of [-38, 108]) {
+      for (const z of [northZ, southZ]) {
         const shoe = new THREE.Mesh(new THREE.BoxGeometry(.82, 1.33, 2.35), redSteel);
         shoe.position.set(arch.position.x, deckYAt(z) + .33, z);
         shoe.castShadow = shoe.receiveShadow = true;
@@ -969,36 +1063,42 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
       }
     }
     const pillarMat = new THREE.MeshStandardMaterial({ color: 0x9e322a, roughness: 0.95 });
-    for (const z of [-38, 12, 82, 108]) {
+    for (const z of [-72, northZ, southZ, 95]) {
       const cap = deckYAt(z) - 0.22;
       const pillar = new THREE.Mesh(new THREE.BoxGeometry(13.5, cap + 7, 3.2), pillarMat);
-      pillar.position.set(-20, (cap - 7) / 2, z);
+      pillar.position.set(centerX, (cap - 7) / 2, z);
       pillar.castShadow = true;
       group.add(pillar);
     }
-    const hangers = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.065, 0.065, 1, 6), redSteel, 22);
+    const hangerZs: number[] = [];
+    for (let z = northZ + 8; z <= southZ - 6; z += 10.5) hangerZs.push(z);
+    const hangers = new THREE.InstancedMesh(
+      new THREE.CylinderGeometry(0.065, 0.065, 1, 6), redSteel, hangerZs.length * 2,
+    );
     const hangerMatrix = new THREE.Matrix4();
     let index = 0;
     for (const sideX of [-offset, offset]) {
-      for (const [a, b] of [[-38, 48], [48, 108]]) {
+      const spans: [number, number][] = [[northZ, archCenterZ], [archCenterZ, southZ]];
+      for (const [a, b] of spans) {
         const start = deckYAt(a), end = deckYAt(b);
         const length = Math.hypot(b - a, end - start);
         const rail = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.86, length), redSteel);
-        rail.position.set(-20 + sideX, (start + end) / 2 + 0.41, (a + b) / 2);
+        rail.position.set(centerX + sideX, (start + end) / 2 + 0.41, (a + b) / 2);
         rail.rotation.x = -Math.atan2(end - start, b - a);
         rail.castShadow = rail.receiveShadow = true;
         group.add(rail);
       }
-      for (let z = -25; z <= 95; z += 12) {
+      for (const z of hangerZs) {
         const top = archY(z);
         const base = deckYAt(z);
-        hangerMatrix.makeScale(1, top - base, 1).setPosition(-20 + sideX, (base + top) / 2, z);
+        const h = Math.max(0.4, top - base);
+        hangerMatrix.makeScale(1, h, 1).setPosition(centerX + sideX, (base + top) / 2, z);
         hangers.setMatrixAt(index++, hangerMatrix);
       }
     }
     group.add(hangers);
 
-    // 桥灯与暖色光池：让赤龙飞渡在黄昏和夜里成为真正的舞台
+    // 桥灯与暖色光池
     const lampIron = new THREE.MeshStandardMaterial({ color: 0x2e2421, roughness: 0.65, metalness: 0.5 });
     const lampBulb = new THREE.MeshStandardMaterial({
       color: 0xffd58a,
@@ -1009,20 +1109,20 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
     registerGlow(lampBulb, 2.8, 0.6);
     const lampGeo = new THREE.SphereGeometry(0.32, 10, 8);
     const poleGeo = new THREE.CylinderGeometry(0.06, 0.1, 2.8, 6);
-    const lampZs = [142, 116, 92, 66, 40, 14, -14, -42, -70, -98];
+    const lampZs = [88, 70, 50, 30, 10, -10, -30, -50, -68];
     lampZs.forEach((z, index) => {
       const y = deckYAt(z);
       for (const sideX of [-offset, offset]) {
         const pole = new THREE.Mesh(poleGeo, lampIron);
-        pole.position.set(-20 + sideX, y + 1.4, z);
+        pole.position.set(centerX + sideX, y + 1.4, z);
         group.add(pole);
         const bulb = new THREE.Mesh(lampGeo, lampBulb);
-        bulb.position.set(-20 + sideX, y + 2.95, z);
+        bulb.position.set(centerX + sideX, y + 2.95, z);
         group.add(bulb);
       }
       if (index % 2 === 0) {
         const light = new THREE.PointLight(0xffb46a, 0, 46, 2);
-        light.position.set(-20, y + 4.2, z);
+        light.position.set(centerX, y + 4.2, z);
         group.add(light);
         nightLights.push({ light, base: 0, night: 110 });
       }
@@ -1031,34 +1131,7 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
   }
   buildRedDragonBridge();
 
-  function buildAncientStoneBridge(): void {
-    const stoneMat = new THREE.MeshStandardMaterial({ color: 0x8b8880, roughness: 0.9 });
-    const lanternMat = new THREE.MeshStandardMaterial({
-      color: 0xffd275,
-      emissive: 0xff9b29,
-      emissiveIntensity: 0.5,
-    });
-    registerGlow(lanternMat, 2.2, 0.5);
-
-    // 济川古渡桥（x=225, z=-45..125）石墩与栏杆灯柱
-    for (let z = -30; z <= 110; z += 28) {
-      const pier = new THREE.Mesh(new THREE.BoxGeometry(15, 10, 4.5), stoneMat);
-      pier.position.set(225, -1, z);
-      scene.add(pier);
-
-      for (const sideX of [-7.1, 7.1]) {
-        const post = new THREE.Mesh(new THREE.BoxGeometry(0.9, 1.8, 0.9), stoneMat);
-        post.position.set(225 + sideX, z === 42 ? 6.2 : 3.2, z);
-        scene.add(post);
-        const lamp = new THREE.Mesh(new THREE.SphereGeometry(0.42, 8, 8), lanternMat);
-        lamp.position.set(225 + sideX, z === 42 ? 7.3 : 4.3, z);
-        scene.add(lamp);
-      }
-    }
-  }
-  buildAncientStoneBridge();
-
-  // 6. 卧舟水洞（双龙洞溶洞隧道 + 幽蓝暗河光源 + 洞口瀑布）
+  // 6. 卧舟水洞
   function buildDragonTunnel(): void {
     const { centerX, startZ, endZ, width, floorStartY, floorEndY, ceilingHeight } = TUNNEL_CONFIG;
     const rockMat = new THREE.MeshStandardMaterial({
@@ -1106,14 +1179,12 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
       }
     }
 
-    // 南口外的瀑布已移到双龙洞门楼两侧，由 jinhuaDistrict 与石垛一起搭建。
-
     // 洞里几盏冷色灯，给盘山公路的归途一点方向感
-    for (const tz of [-292, -252, -212, -172]) {
-      const t = (tz - startZ) / (endZ - startZ);
-      const floorY = THREE.MathUtils.lerp(floorStartY, floorEndY, t);
+    for (const frac of [0.2, 0.45, 0.68, 0.88]) {
+      const t = THREE.MathUtils.lerp(startZ, endZ, frac);
+      const floorY = THREE.MathUtils.lerp(floorStartY, floorEndY, frac);
       const light = new THREE.PointLight(0x65d9ff, 0, 50, 2);
-      light.position.set(centerX, floorY + 4.2, tz);
+      light.position.set(centerX, floorY + 4.2, t);
       scene.add(light);
       nightLights.push({ light, base: 26, night: 54 });
     }
@@ -1130,13 +1201,15 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
   bore.position.set(west.x, west.floor + 0.8, (west.start + west.end) / 2);
   bore.scale.z = 0.87;
   scene.add(bore);
+  const guideCount = Math.max(4, Math.floor(Math.abs(west.end - west.start) / 8));
   const guides = new THREE.InstancedMesh(new THREE.BoxGeometry(0.24, 0.28, 4),
-    new THREE.MeshBasicMaterial({ color: 0xffd591 }), 18);
+    new THREE.MeshBasicMaterial({ color: 0xffd591 }), guideCount * 2);
   const transform = new THREE.Matrix4();
-  for (let i = 0; i < 9; i++) {
+  for (let i = 0; i < guideCount; i++) {
+    const gz = THREE.MathUtils.lerp(west.start, west.end, (i + 0.5) / guideCount);
     for (const side of [-1, 1]) {
       guides.setMatrixAt(i * 2 + (side > 0 ? 1 : 0),
-        transform.makeTranslation(west.x + side * 10.5, west.floor + 4.55, west.start + 5 + i * 8));
+        transform.makeTranslation(west.x + side * 10.5, west.floor + 4.55, gz));
     }
   }
   scene.add(guides);
@@ -1241,7 +1314,7 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
       parent.add(sign);
     };
 
-    // A. 凌云琉璃塔（9层八角古塔，x=95, z=-32，婺江之北 · 万佛塔意象）
+    // A. 凌云琉璃塔（九层八角古塔 · 霁州旧城）
     const pagoda = new THREE.Group();
     const pagBaseY = getTerrainHeight(pagodaSite.x, pagodaSite.z);
     pagoda.position.set(pagodaSite.x, pagBaseY, pagodaSite.z);
@@ -1289,7 +1362,7 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
     scene.add(pagodaLight);
     nightLights.push({ light: pagodaLight, base: 0, night: 170 });
 
-    // B. 醉月凭栏阁 & 青石绣巷（古子城意象 · 婺江之北）
+    // B. 醉月凭栏阁 & 青石绣巷（霁州旧城）
     const townGroup = new THREE.Group();
     const { x: px, z: pz } = pavilion;
     const pavY = getTerrainHeight(px, pz);
@@ -1313,7 +1386,7 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
     roof1.position.set(px, pavY + 11.6, pz);
     townGroup.add(roof1);
 
-    // 周边青石绣巷古民居矩阵（江北古子城）
+    // 周边青石绣巷古民居矩阵（江北旧城）
     for (const [hx, hz, rot] of alleys) {
       const hy = getTerrainHeight(hx, hz);
       const house = new THREE.Group();
@@ -1340,7 +1413,7 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
     }
     scene.add(townGroup);
 
-    // C. 1932 铁笛旧驿（老火车站月台 + 复古蒸汽机车，x=-210, z=-208，婺江之北 · 金华老站意象）
+    // C. 1932 铁笛旧驿（老火车站月台 + 复古蒸汽机车）
     const railGroup = new THREE.Group();
     const ry = getTerrainHeight(stationSite.x, stationSite.z);
     const station = new THREE.Mesh(
@@ -1350,19 +1423,22 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
     station.position.set(stationSite.x, ry + 4.25, stationSite.z);
     station.castShadow = true;
     railGroup.add(station);
-    const stRoof = new THREE.Mesh(new THREE.BoxGeometry(37, 1.5, 14), darkTile);
-    stRoof.position.set(-210, ry + 9.2, -208);
+    const stRoof = new THREE.Mesh(new THREE.BoxGeometry(stationSite.w + 3, 1.5, stationSite.d + 2), darkTile);
+    stRoof.position.set(stationSite.x, ry + 9.2, stationSite.z);
     railGroup.add(stRoof);
 
-    for (const wx of [-223, -217.5, -212, -206.5, -201]) {
-      addWindow(railGroup, wx, ry + 5.3, -214.03, Math.PI, 3.1, 2.2, windowWarm);
+    for (const wx of [-13, -7.5, -2, 3.5, 9]) {
+      addWindow(
+        railGroup, stationSite.x + wx, ry + 5.3,
+        stationSite.z - stationSite.d / 2 - 0.03, Math.PI, 3.1, 2.2, windowWarm,
+      );
     }
     addSign(
       '1932 铁笛旧驿',
       '蒸汽机车 · 老月台',
-      -210,
+      stationSite.x,
       ry + 10.1,
-      -214.18,
+      stationSite.z - stationSite.d / 2 - 0.18,
       Math.PI,
       16.5,
       5.15,
@@ -1370,20 +1446,21 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
       railGroup,
     );
     const stationLight = new THREE.PointLight(0xffb066, 0, 64, 2);
-    stationLight.position.set(-210, ry + 6.4, -220);
+    stationLight.position.set(stationSite.x, ry + 6.4, stationSite.z - 12);
     scene.add(stationLight);
     nightLights.push({ light: stationLight, base: 0, night: 120 });
 
     // 老铁轨与复古蒸汽机车
     const ironMat = new THREE.MeshStandardMaterial({ color: 0x3a3e42, metalness: 0.8, roughness: 0.4 });
-    for (const rz of [-224, -221.8]) {
-      const rail = new THREE.Mesh(new THREE.BoxGeometry(240, 0.25, 0.25), ironMat);
-      rail.position.set(-190, ry + 0.15, rz);
+    const trackZ = stationSite.z - stationSite.d / 2 - 7.2;
+    for (const rz of [trackZ, trackZ + 2.2]) {
+      const rail = new THREE.Mesh(new THREE.BoxGeometry(140, 0.25, 0.25), ironMat);
+      rail.position.set(stationSite.x + 10, ry + 0.15, rz);
       railGroup.add(rail);
     }
     // 蒸汽机车头
     const loco = new THREE.Group();
-    loco.position.set(-235, ry + 0.3, -222.9);
+    loco.position.set(stationSite.x - 25, ry + 0.3, trackZ + 0.9);
     const boiler = new THREE.Mesh(new THREE.CylinderGeometry(1.7, 1.7, 10.5, 16), palaceDark);
     boiler.rotation.z = Math.PI / 2;
     boiler.position.set(1.5, 2.4, 0);
@@ -1401,16 +1478,16 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
         new THREE.BoxGeometry(16, 3.8, 3.3),
         new THREE.MeshStandardMaterial({ color: 0x255939, roughness: 0.6 })
       );
-      coach.position.set(-253 - c * 18, ry + 2.3, -222.9);
+      coach.position.set(stationSite.x - 43 - c * 18, ry + 2.3, trackZ + 0.9);
       coach.castShadow = true;
       railGroup.add(coach);
     }
     scene.add(railGroup);
 
-    // D. 玉簪孤峰山顶八角亭（x=245, z=-450）
-    const peakY = getTerrainHeight(245, -450);
+    // D. 玉簪孤峰山顶八角亭
+    const peakY = getTerrainHeight(ANCHORS.mountainPeak.x, ANCHORS.mountainPeak.z);
     const peakPav = new THREE.Group();
-    peakPav.position.set(245, peakY - 0.5, -450);
+    peakPav.position.set(ANCHORS.mountainPeak.x, peakY - 0.5, ANCHORS.mountainPeak.z);
     const pBase = new THREE.Mesh(new THREE.CylinderGeometry(5, 6, 1.5, 8), whiteWall);
     peakPav.add(pBase);
     const pRoof = new THREE.Mesh(new THREE.ConeGeometry(6.8, 3.2, 8), goldMat);
@@ -1424,7 +1501,7 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
     }
     scene.add(peakPav);
 
-    // E. 梦华千宫 & 万象风华台（x=385, z=365）
+    // E. 梦华千宫 & 万象风华台
     const palGroup = new THREE.Group();
     const palY = getTerrainHeight(palace.x, palace.z);
     palGroup.position.set(palace.x, palY, palace.z);
@@ -1461,7 +1538,7 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
       palGroup,
     );
     const palaceLightA = new THREE.PointLight(0xffa95c, 0, 95, 2);
-    palaceLightA.position.set(385, palY + 12, 340);
+    palaceLightA.position.set(palace.x, palY + 12, palace.z - 25);
     scene.add(palaceLightA);
     nightLights.push({ light: palaceLightA, base: 0, night: 180 });
     // 嘉年华霓虹拱门（万象风华台前）
@@ -1471,7 +1548,7 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
     palGroup.add(gate);
     scene.add(palGroup);
 
-    // F. 锦帆云肆现代商贸矩阵（x=535, z=30）
+    // F. 锦帆云肆现代商贸矩阵
     let tallestMallY = 0;
     for (const { x: mx, z: mz, w, h, d } of markets) {
       const my = getTerrainHeight(mx, mz);
@@ -1492,27 +1569,27 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
     addSign(
       '锦帆云肆',
       '万国玻璃商贸矩阵',
-      492.7,
+      ANCHORS.market.x - 86,
       22,
-      -90,
+      ANCHORS.market.z + 80,
       -Math.PI / 2,
       17,
       5.4,
       { bg: '#0d1a24', fg: '#92e5f2', border: '#3fc7dc' },
     );
     const marketLight = new THREE.PointLight(0x58d8ff, 0, 100, 2);
-    marketLight.position.set(510, tallestMallY + 18, 30);
+    marketLight.position.set(ANCHORS.market.x, tallestMallY + 18, ANCHORS.market.z);
     scene.add(marketLight);
     nightLights.push({ light: marketLight, base: 0, night: 150 });
 
-    // G. 西北太极棋坪村（x=-455, z=-185）
-    const vCenterY = getTerrainHeight(-455, -185);
+    // G. 西北太极棋坪村
+    const vCenterY = getTerrainHeight(ANCHORS.village.x, ANCHORS.village.z);
     const pond = new THREE.Mesh(
       new THREE.CircleGeometry(14, 24),
       new THREE.MeshStandardMaterial({ color: 0x3b868e, roughness: 0.15 })
     );
     pond.rotation.x = -Math.PI / 2;
-    pond.position.set(-455, vCenterY + 0.15, -185);
+    pond.position.set(ANCHORS.village.x, vCenterY + 0.15, ANCHORS.village.z);
     scene.add(pond);
 
     for (const { x: vx, z: vz, yaw, radius: ringR, w, d } of village) {
@@ -1535,16 +1612,16 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
     addSign(
       '太极棋坪村',
       '八卦水乡 · 花海梯田',
-      -455,
+      ANCHORS.village.x,
       vCenterY + 10.5,
-      -169,
+      ANCHORS.village.z + 16,
       0,
       11,
       3.45,
       { bg: '#1b231d', fg: '#eed99c', border: '#7f9a6b' },
     );
 
-    // H. 西南赤壁丹崖 & 玄石烟村（x=-510, z=385）
+    // H. 西南赤壁丹崖 & 玄石烟村
     for (const [px, pz, rad, h] of pillars) {
       const py = getTerrainHeight(px, pz);
       const cliff = new THREE.Mesh(new THREE.CylinderGeometry(rad * 0.72, rad, h, 9), danxiaMat);
@@ -1591,8 +1668,8 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
   }
   buildLandmarks();
 
-  // 7-1. 金华意象路网配套：双龙桥、G60 高速设施、城市建筑与街景、双龙洞门楼/瀑布
-  buildJinhuaStructures({ scene, registerGlow, nightLights });
+  // 7-1. 城市建筑、校园、商场、高速公路与桥梁设施
+  buildCityStructures({ scene, registerGlow, nightLights });
 
   // 8. InstancedMesh 大规模生态植被（针叶林、团块阔叶林、四季树木、油菜花海）
   const treeCount = 4000;
@@ -1775,7 +1852,7 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
   }
 
   // 山地密林通道：剩余松树名额全部定向种在山道（mountain 类型路段）
-  // 两侧 8~120m 的坡面带——玩家在青云三十六盘/北山盘道看到的山坡
+  // 两侧 8~120m 的坡面带——玩家在岚山盘道看到的山坡
   // 因此被森林盖住，而不是靠全图均匀撒点碰运气。
   interface MtnSeg { ax: number; az: number; dx: number; dz: number; }
   const mtnSegs: MtnSeg[] = [];
@@ -1804,7 +1881,7 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
     const z = seg.az + seg.dz * t + nx * lateral * side;
     if (!isSafeForFoliage(x, z)) continue;
     const y = landY(x, z);
-    if (y < 2.5 || y > 36) continue;
+    if (y < 2.5 || y > 150) continue;
     // 坡面密林允许较陡的坡度（山道两侧的切坡也要长树）
     const hx = landY(x + 2.2, z);
     const hz = landY(x, z + 2.2);
@@ -1841,7 +1918,7 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
     const z = (rand() - 0.5) * 2080;
     if (!isSafeForFoliage(x, z)) continue;
     const y = landY(x, z);
-    if (y < WATER_LEVEL + 1.4 || y > 30) continue;
+    if (y < WATER_LEVEL + 1.4 || y > 150) continue;
     const grove =
       Math.sin(x * 0.026 + 1.3) +
       Math.cos(z * 0.024 - 0.7) +
@@ -1892,8 +1969,8 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
     attempts++;
     const ang = rand() * Math.PI * 2;
     const rad = 58 + rand() * 145;
-    const x = -455 + Math.cos(ang) * rad;
-    const z = -185 + Math.sin(ang) * rad;
+    const x = ANCHORS.village.x + Math.cos(ang) * rad;
+    const z = ANCHORS.village.z + Math.sin(ang) * rad;
     if (!isSafeForFoliage(x, z)) continue;
     const radius = 0.8 + rand() * 1.4;
     const size = 0.7 + rand() * 0.6;
@@ -1923,7 +2000,7 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
   if (flowers.instanceColor) flowers.instanceColor.needsUpdate = true;
   scene.add(flowers);
 
-  // 8-1. 细密 environ 植被层：草丛/灌木/岩石/芦苇/竹丛/香樟/北山茶园
+  // 8-1. 细密 environ 植被层：草丛/灌木/岩石/芦苇/竹丛/香樟/岚山茶园
   // 这些层全部使用 InstancedMesh，只在构造期建立，不进入每帧 CPU 更新。
   let vegSeed = 987654321;
   const vrand = (): number => {
@@ -2332,7 +2409,7 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
   }
   finalizeInstanced(reedMesh, reedN);
 
-  // 竹丛：金华山/婺江岸的竖向细杆与碎叶团
+  // 竹丛：岚山/霁江岸的竖向细杆与碎叶团
   const bambooStalkMat = new THREE.MeshStandardMaterial({
     color: 0x768f52,
     roughness: 0.82,
@@ -2427,22 +2504,21 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
     return true;
   };
 
-  const streetTreeIds = [
-    'city_ring',
-    'railway_drag',
-    'east_palace_loop',
-    'shuanglong_north',
-    'shuanglong_south',
-    'bayi_north',
-    'renmin_road',
-    'liyu_road',
-    'dongshi_street',
-    'haitang_road',
-    'g60_danxia_ramp',
-  ];
-  for (const id of streetTreeIds) {
-    const road = ROADS.find((item) => item.id === id);
-    if (!road) continue;
+  const streetTreeRoads = ROADS
+    .filter((road) => road.kind === 'street' && !road.isBridge && !road.isTunnel)
+    .map((road) => {
+      let length = 0;
+      const count = road.closed ? road.nodes.length : road.nodes.length - 1;
+      for (let i = 0; i < count; i++) {
+        const a = road.nodes[i], b = road.nodes[(i + 1) % road.nodes.length];
+        length += Math.hypot(b.x - a.x, b.z - a.z);
+      }
+      return { road, length };
+    })
+    .sort((a, b) => b.length - a.length)
+    .slice(0, 18)
+    .map((item) => item.road);
+  for (const road of streetTreeRoads) {
     const segCount = road.closed ? road.nodes.length : road.nodes.length - 1;
     interface TreeSeg {
       ax: number;
@@ -2525,14 +2601,14 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
   finalizeInstanced(camphorTrunkMesh, camphorN);
   finalizeInstanced(camphorCrownMesh, camphorCrownN);
 
-  // 北山云雾茶垄：点彩叶卡矮簇沿山坡成行，与全图树木同材质语言。
+  // 岚山云雾茶垄：点彩叶卡矮簇沿山坡成行，与全图树木同材质语言。
   const teaMesh = addInstanced(crownGeo, leafMat, 880, true, true);
   teaMesh.customDepthMaterial = leafDepthMat;
   let teaN = 0;
   const teaPatches = [
-    { x0: -126, x1: -64, z0: -252, z1: -188 },
-    { x0: 6, x1: 84, z0: -294, z1: -222 },
-    { x0: -62, x1: 14, z0: -322, z1: -264 },
+    { x0: -335, x1: -262, z0: -648, z1: -584 },
+    { x0: -195, x1: -122, z0: -764, z1: -702 },
+    { x0: -95, x1: -20, z0: -566, z1: -504 },
   ];
   for (const patch of teaPatches) {
     let row = 0;
@@ -2542,7 +2618,7 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
         const jz = gz + (vrand() - 0.5) * 0.42;
         if (!isSafeForFoliage(jx, jz)) continue;
         const y = getTerrainHeight(jx, jz);
-        if (y < 3.2 || y > 25.5) continue;
+        if (y < 3.2 || y > 95) continue;
         if (terrainSlope(jx, jz, y) > 1.12) continue;
         if (vrand() < 0.14) continue;
         const s = 0.14 + vrand() * 0.1; // 冠几何缩成 0.8~1.3m 宽的茶垄团
@@ -2708,8 +2784,9 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
         : s.type === 'danger_sign'
           ? 0xff7b29
           : 0xffe14d;
+    const ringRadius = s.type === 'drift_zone' ? 11 : 7;
     const ring = new THREE.Mesh(
-      new THREE.TorusGeometry(s.type === 'drift_zone' ? 11 : 7, 0.45, 10, 32),
+      new THREE.TorusGeometry(ringRadius, 0.45, 10, 32),
       new THREE.MeshStandardMaterial({
         color: col,
         emissive: col,
@@ -2718,7 +2795,9 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
         opacity: 0.78,
       })
     );
-    ring.position.set(s.x, sy + (s.type === 'drift_zone' ? 10 : s.type === 'danger_sign' ? 7 : 4.5), s.z);
+    // Keep the hoop clear of the road deck so its lower arc never reads as a
+    // floating cyan puddle when it rotates.
+    ring.position.set(s.x, sy + ringRadius + 1.8, s.z);
     scene.add(ring);
     stuntMeshes.push(ring);
   }
@@ -2835,19 +2914,19 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
     if (i < 4) {
       cx = LAKE_CENTER.x;
       cz = LAKE_CENTER.z;
-      baseY = 47 + i * 3.6;
+      baseY = LAKE_WATER_Y + 12 + i * 3.6;
       radius = 28 + i * 7;
       speed = 0.1 + i * 0.02;
     } else if (i < 8) {
-      cx = -140 + (i - 4) * 110;
-      cz = 30 + (i - 4) * 6;
-      baseY = 27 + (i - 4) * 4.5;
+      cx = -160 + (i - 4) * 90;
+      cz = 10 + (i - 4) * 12;
+      baseY = 14 + (i - 4) * 3.2;
       radius = 18 + (i - 4) * 6;
       speed = 0.08 + (i - 4) * 0.024;
     } else {
-      cx = 20 + (i - 8) * 90;
-      cz = -295 - (i - 8) * 15;
-      baseY = 42 + (i - 8) * 4.2;
+      cx = -200 + (i - 8) * 80;
+      cz = -760 - (i - 8) * 15;
+      baseY = 92 + (i - 8) * 4.2;
       radius = 25 + (i - 8) * 6;
       speed = 0.11 + (i - 8) * 0.02;
     }
@@ -3257,13 +3336,19 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
     partMat.opacity = particleBaseOpacity * particleFade;
   }
 
+  let stuntMarkersVisible = true;
+  function setStuntMarkersVisible(visible: boolean): void {
+    stuntMarkersVisible = visible;
+    for (const ring of stuntMeshes) ring.visible = visible && !cpGroup.visible;
+  }
+
   function setRaceCheckpointsVisible(
     visible: boolean,
     activeIdx: number,
     checkpoints?: RaceCheckpoint[],
   ): void {
     cpGroup.visible = visible;
-    for (const ring of stuntMeshes) ring.visible = !visible;
+    for (const ring of stuntMeshes) ring.visible = !visible && stuntMarkersVisible;
     if (!visible) return;
     const route = checkpoints ?? RACE_CHECKPOINTS;
     for (let i = 0; i < cpMeshes.length; i++) {
@@ -3313,5 +3398,6 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
     updateEffects,
     setRaceCheckpointsVisible,
     setBarnDiscovered,
+    setStuntMarkersVisible,
   };
 }

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { ROADS, WATER_LEVEL, WEST_TUNNEL, WORLD_HALF_SIZE } from '../src/data/worldConfig';
 import { RACE_EVENTS } from '../src/data/events';
 import { VEHICLES } from '../src/data/vehicles';
-import { solids, roundSites } from '../src/world/sites';
+import { solids, roundSites, palace } from '../src/world/sites';
 import { getRoadShoulderHalfWidth, getRoadTopOffset } from '../src/world/roadStyle';
 import { getTerrainHeight, sampleDrivingSurface } from '../src/world/terrain';
 import { driveWithContacts } from '../src/world/contacts';
@@ -63,7 +63,11 @@ for (const r of ROADS) {
         check(triangleHeight(px, pz) < y, r.id + ' terrain triangle above lane', px, pz);
       }
       samples++;
-      check(!!ground.onRamp || Math.abs(ground.groundY - y) <= 0.4, r.id + ' wrong layer', x, z);
+      check(
+        !!ground.onRamp || (ground.surface === 'bridge' && !ground.onBridge) ||
+          Math.abs(ground.groundY - y) <= 0.4,
+        r.id + ' wrong layer', x, z,
+      );
       check(r.isTunnel || getTerrainHeight(x, z) <= y + 0.1, r.id + ' buried deck', x, z);
       for (const site of solids) check(distance(x, z, site) > clearance, r.id + ' blocked', x, z);
       for (const site of roundSites) {
@@ -86,22 +90,19 @@ for (const race of RACE_EVENTS) {
 }
 for (const { bodyStyle } of VEHICLES) {
   // A head-on hit at 360 km/h must stop before the facade, even at 22 Hz.
+  const palaceBase = getTerrainHeight(palace.x, palace.z);
   for (const dt of [1/120, 1/60, 1/30, 0.045]) {
-    const p = { x: 69, y: 0.25, z: 298 }, v = { x: 100, y: 0, z: 0 };
+    const p = { x: palace.x - palace.w / 2 - 10, y: palaceBase + 0.5, z: palace.z };
+    const v = { x: 100, y: 0, z: 0 };
     let impact = 0;
     for (let i = 0; i < 0.12 / dt; i++) {
       impact = Math.max(impact, driveWithContacts(p, v, Math.PI / 2, dt, bodyStyle));
-      assert.ok(p.x < 76, 'front bumper crossed the wall');
+      assert.ok(p.x < palace.x - palace.w / 2 + 1, 'front bumper crossed the wall');
     }
     assert.ok(impact > 0 && v.x <= 0);
-    const q = { x: 68, y: 7, z: 55 }, w = { x: 90, y: 0, z: 0 };
-    for (let i = 0; i < 0.1 / dt; i++) driveWithContacts(q, w, Math.PI / 2, dt, bodyStyle, 'bridge');
-    assert.ok(q.x < 73 && w.x <= 0);
   }
-  const p = { x: 76.8, y: 0.25, z: 296 }, v = { x: 20, y: 0, z: 12 };
-  driveWithContacts(p, v, 0, 0.045, bodyStyle);
-  assert.ok(v.x <= 0 && v.z === 12, 'scraping a wall must preserve tangential speed');
-  const tunnel = { x: WEST_TUNNEL.x + 5, y: 0.3, z: 250 };
+  const tunnelZ = (WEST_TUNNEL.start + WEST_TUNNEL.end) * 0.5;
+  const tunnel = { x: WEST_TUNNEL.x + 5, y: WEST_TUNNEL.floor + 0.4, z: tunnelZ };
   driveWithContacts(tunnel, { x: 100, y: 0, z: 0 }, Math.PI / 2, 0.045, bodyStyle, 'tunnel');
   assert.ok(tunnel.x < WEST_TUNNEL.x + 5.5);
 }

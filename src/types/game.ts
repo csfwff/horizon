@@ -111,6 +111,65 @@ export interface LandmarkDef {
   color: string;
 }
 
+export type CityBuildingKind =
+  | 'tower'
+  | 'apartment'
+  | 'shop'
+  | 'mall'
+  | 'hotel'
+  | 'hospital'
+  | 'school'
+  | 'university'
+  | 'industrial';
+
+/** One generated building footprint. The renderer turns it into a detailed
+ *  facade, roof and (optionally) night-window assembly. */
+export interface CityBuildingSpec {
+  id: string;
+  x: number;
+  z: number;
+  w: number;
+  d: number;
+  h: number;
+  yaw: number;
+  kind: CityBuildingKind;
+  color: number;
+  name?: string;
+}
+
+export type CampusKind = 'school' | 'university' | 'hospital';
+
+/** A campus reservation: its blocks are separate building specs, the field /
+ *  running track is drawn by the campus renderer. */
+export interface CityCampusSpec {
+  id: string;
+  x: number;
+  z: number;
+  w: number;
+  d: number;
+  yaw: number;
+  kind: CampusKind;
+  name: string;
+  field: boolean;
+}
+
+export interface CityRailLine {
+  id: string;
+  kind: 'rail' | 'highspeed' | 'metro' | 'branch';
+  pts: [number, number][];
+}
+
+export interface CityPowerLine {
+  id: string;
+  towers: [number, number][];
+  height: number;
+}
+
+export interface CityFarmland {
+  idx: number;
+  pts: [number, number][];
+}
+
 export interface PRStuntDef {
   id: string;
   type: 'speed_trap' | 'danger_sign' | 'drift_zone';
@@ -141,7 +200,7 @@ export interface RaceCheckpoint {
   width: number;
 }
 
-export type RaceEventId = 'shanhe_circuit' | 'danxia_sprint' | 'railway_dash' | 'shuanglong_run';
+export type RaceEventId = 'shanhe_circuit' | 'danxia_sprint' | 'railway_dash' | 'qingluan_run';
 
 export interface RaceEventDef {
   id: RaceEventId;

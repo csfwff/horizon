@@ -150,8 +150,8 @@ export class CameraDirector {
   /** First frame of the title screen: the bridge, the car and the open road. */
   public snapToTitle(car: SimcadeCarController): void {
     this.titleClock = 0;
-    this.camPos.set(car.position.x - 8.6, car.position.y + 4.05, car.position.z + 13.2);
-    this.camLook.set(car.position.x + 2.6, car.position.y + 2.0, car.position.z - 38);
+    this.camPos.set(car.position.x - 5.0, car.position.y + 4.2, car.position.z + 11.0);
+    this.camLook.set(car.position.x + 1.8, car.position.y + 2.0, car.position.z - 36);
     this.camera.position.copy(this.camPos);
     this.camera.lookAt(this.camLook);
     this.fov = 54;
@@ -325,16 +325,16 @@ export class CameraDirector {
     const drift = this.reducedMotion ? 0.35 : 1;
 
     const desired = this.tmp.set(
-      car.position.x - 8.6 - Math.sin(t * 0.055) * 0.9 * drift,
-      car.position.y + 4.05 + Math.sin(t * 0.08) * 0.16 * drift,
-      car.position.z + 13.2 + Math.cos(t * 0.045) * 0.5 * drift,
+      car.position.x - 5.0 - Math.sin(t * 0.055) * 0.9 * drift,
+      car.position.y + 4.2 + Math.sin(t * 0.08) * 0.16 * drift,
+      car.position.z + 11.0 + Math.cos(t * 0.045) * 0.5 * drift,
     );
     this.camPos.lerp(desired, 1 - Math.exp(-1.5 * dt));
 
     const look = this.tmp.set(
-      car.position.x + 2.6,
+      car.position.x + 1.8,
       car.position.y + 2.0 + Math.sin(t * 0.07) * 0.1,
-      car.position.z - 38,
+      car.position.z - 36,
     );
     this.camLook.lerp(look, 1 - Math.exp(-1.5 * dt));
 

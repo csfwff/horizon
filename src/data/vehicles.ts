@@ -129,7 +129,7 @@ export const VEHICLES: VehicleSpec[] = [
     model: '素雪 86',
     piClass: 'C',
     piScore: 570,
-    tagline: '轻量化后驱山道舞者 · 专为青云三十六盘而生',
+    tagline: '轻量化后驱山道舞者 · 专为岚山盘道而生',
     drivetrain: 'RWD',
     bodyStyle: 'coupe',
     primaryColor: 0xf4f5f0,
