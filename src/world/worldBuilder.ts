@@ -1,5 +1,13 @@
 import * as THREE from 'three';
-import { birchTrunk, broadleafCrown, createBarkTexture, createLeafClusterTexture, meadowPatch, pineCrown } from './vegetation';
+import {
+  createBarkTexture,
+  createShrubGeometry,
+  createTeaBushGeometry,
+  createTreeVariant,
+  meadowPatch,
+  type TreeVariant,
+} from './vegetation';
+import { clearTreeColliders, registerTreeCollider } from './treeColliders';
 import {
   ANCHORS,
   BARN_FINDS,
@@ -26,6 +34,8 @@ import type { RaceCheckpoint, SeasonConfig, SeasonId } from '../types/game';
 import {
   getRiverCenterZ,
   getTerrainHeight,
+  getTerrainMeshHeight,
+  TERRAIN_MESH_SEGMENTS,
   isOnSandbarIsland,
   riverNetworkNearest,
   sampleDrivingSurface,
@@ -327,6 +337,7 @@ function createEnvMap(
 }
 
 export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): WorldHandles {
+  clearTreeColliders();
   // 1. 天空与光照系统
   const hemiLight = new THREE.HemisphereLight(0x9ec0b5, 0x3b4538, 0.95);
   scene.add(hemiLight);
@@ -454,27 +465,22 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
   const skyDome = new THREE.Mesh(skyGeo, skyMat);
   scene.add(skyDome);
 
-  // 2. 连续的低多边形地形：去索引后每个三角面有独立颜色与平面法线，
-  // 像手工搭建的微缩沙盘；低地再叠上大块田畴色差，远看有拼布般的色块。
-  const gridSegs = 240;
+  // 2. 连续的低多边形地形：颜色仍按三角碎面分区，但法线沿共享顶点平滑，
+  // 并把网格细分到 320×320，让坡面轮廓不再是一串尖锐折角。
+  // 高度网格在 terrain.ts 中缓存，物理越野高度与这里渲染的两块三角形完全一致。
+  const gridSegs = TERRAIN_MESH_SEGMENTS;
   const terrainSize = WORLD_HALF_SIZE * 2;
   const indexedTerrainGeo = new THREE.PlaneGeometry(terrainSize, terrainSize, gridSegs, gridSegs);
   indexedTerrainGeo.rotateX(-Math.PI / 2);
-  // Sample shared grid vertices once before splitting faces for flat terrain colors.
   const grid = indexedTerrainGeo.attributes.position;
   for (let i = 0; i < grid.count; i++) {
-    grid.setY(i, getTerrainHeight(grid.getX(i), grid.getZ(i)));
+    grid.setY(i, getTerrainMeshHeight(grid.getX(i), grid.getZ(i)));
   }
-  // Anchor plants to the same two triangles as PlaneGeometry, including road cuts.
+  // Smooth shared vertex normals before splitting the mesh into coloured faces.
+  indexedTerrainGeo.computeVertexNormals();
+  // Anchor plants and scatter to the same two triangles as PlaneGeometry.
   function landY(x: number, z: number): number {
-    const u = (x / terrainSize + 0.5) * gridSegs;
-    const v = (z / terrainSize + 0.5) * gridSegs;
-    if (u < 0 || v < 0 || u >= gridSegs || v >= gridSegs) return getTerrainHeight(x, z);
-    const i = Math.floor(u), j = Math.floor(v), stride = gridSegs + 1;
-    const k = j * stride + i, a = u - i, b = v - j;
-    return a + b <= 1
-      ? grid.getY(k) * (1 - a - b) + grid.getY(k + 1) * a + grid.getY(k + stride) * b
-      : grid.getY(k + stride + 1) * (a + b - 1) + grid.getY(k + stride) * (1 - a) + grid.getY(k + 1) * (1 - b);
+    return getTerrainMeshHeight(x, z);
   }
   const finalTerrainGeo = indexedTerrainGeo.toNonIndexed();
   indexedTerrainGeo.dispose();
@@ -508,7 +514,6 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
       floorEndY: WEST_TUNNEL.floor,
     },
   ];
-  finalTerrainGeo.computeVertexNormals();
   const colors = new Float32Array(vertexCount * 3);
   finalTerrainGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
 
@@ -516,7 +521,7 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
     vertexColors: true,
     roughness: 0.92,
     metalness: 0,
-    flatShading: true,
+    flatShading: false,
   });
   // A terrain triangle can span an entire lane. Clip fragments inside the
   // bore, not whole triangles chosen by their center, keeping the hill above.
@@ -1672,49 +1677,39 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
   buildCityStructures({ scene, registerGlow, nightLights });
 
   // 8. InstancedMesh 大规模生态植被（针叶林、团块阔叶林、四季树木、油菜花海）
-  const treeCount = 4000;
-  const broadleafCount = 850;
-  const avenue = [];
-  for (const x of [59.5, 76.5]) {
-    for (const [start, end] of [[-92, -32], [170, 307]]) {
-      for (let z = start; z <= end; z += 10) avenue.push({ x, z });
-    }
-  }
+  // 3D 叶团的预算：约 8.4k 棵树。所有树共用同一套材质并分树种做少量随机
+  // 变体，枝干和叶团都是实体几何，任意角度都不会退化成纸片。
+  const PINE_TARGET = 5000;
+  const BROADLEAF_TARGET = 1400;
+  const BIRCH_TARGET = 2200;
   const flowerCount = 900 * 16;
   const trunkMat = new THREE.MeshStandardMaterial({ color: 0x8a7154, roughness: 0.95, flatShading: false, map: createBarkTexture('dark') });
-  // 阔叶冠：Alpha Cutout 叶卡 + 球形法线。alphaTest 不用 transparent，
-  // 无透明排序问题；roughness 1 全哑光；逐面顶点色做纵向明暗。
-  const leafTex = createLeafClusterTexture();
+  const birchMat = new THREE.MeshStandardMaterial({ color: 0xf2efe6, roughness: 0.95, metalness: 0, map: createBarkTexture('birch') });
+  // 3D 叶团：顶点色做顶部受光/底部暗部，实际叶色由 instanceColor 承担。
+  // 没有贴图、没有 alpha 镂空、没有 DoubleSide —— 树冠是真的实体。
   const leafMat = new THREE.MeshStandardMaterial({
-    color: 0x7fa24d,
-    map: leafTex,
-    alphaTest: 0.5,
-    side: THREE.DoubleSide,
+    color: 0xffffff,
     roughness: 1,
     metalness: 0,
     vertexColors: true,
+    flatShading: true,
   });
-  // 风摆：顶点着色器里按高度加轻微正弦位移，越高的叶子摆得越多。
+  // 风摆：越高的枝叶摆幅越大，根部保持稳定。
   leafMat.onBeforeCompile = (shader) => {
     shader.uniforms.uTime = { value: 0 };
     shader.vertexShader = 'uniform float uTime;\n' + shader.vertexShader.replace(
       '#include <begin_vertex>',
       `#include <begin_vertex>
-      float swayWeight = clamp((position.y + 2.4) / 4.2, 0.3, 1.0);
+      float swayWeight = clamp((position.y - 0.4) / 5.0, 0.12, 1.0);
+      float phase = instanceMatrix[3].x * 0.13 + instanceMatrix[3].z * 0.17;
       transformed += vec3(
-        sin(uTime * 1.6 + position.x * 0.6 + position.z * 0.45),
+        sin(uTime * 1.35 + phase + position.x * 0.32 + position.y * 0.18),
         0.0,
-        cos(uTime * 1.3 + position.x * 0.5 + position.z * 0.6)
-      ) * 0.07 * swayWeight;`,
+        cos(uTime * 1.1 + phase * 1.3 + position.z * 0.3)
+      ) * 0.055 * swayWeight;`,
     );
     leafMat.userData.shader = shader;
   };
-  // 叶卡投影用带 alphaTest 的深度材质，避免整张方卡投出方形阴影。
-  const leafDepthMat = new THREE.MeshDepthMaterial({
-    depthPacking: THREE.RGBADepthPacking,
-    map: leafTex,
-    alphaTest: 0.5,
-  });
   const flowerMat = new THREE.MeshStandardMaterial({
     color: 0xe8b923,
     roughness: 0.95,
@@ -1722,27 +1717,9 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
     transparent: true,
     opacity: 1,
   });
-
-  const trunkGeo = new THREE.CylinderGeometry(0.32, 0.52, 4.2, 5);
-  // 白桦风格枝干：浅灰白细主干 + 上伸细枝，透过点彩树叶缝隙可见。
-  const birchGeo = birchTrunk();
-  const birchMat = new THREE.MeshStandardMaterial({ color: 0xf2efe6, roughness: 0.95, metalness: 0, map: createBarkTexture('birch') });
-  const foliageGeo = pineCrown();
-  const crownGeo = broadleafCrown();
   const flowerGeo = new THREE.IcosahedronGeometry(0.105, 0);
-
-  const trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, treeCount);
-  // 松树冠也是点彩叶卡（辐射层堆叠），与阔叶树共用材质与镂空投影。
-  const foliages = new THREE.InstancedMesh(foliageGeo, leafMat, treeCount);
-  foliages.customDepthMaterial = leafDepthMat;
-  const leafTrunks = new THREE.InstancedMesh(birchGeo, birchMat, broadleafCount + avenue.length);
-  const leafCrowns = new THREE.InstancedMesh(crownGeo, leafMat, broadleafCount + avenue.length);
-  leafCrowns.customDepthMaterial = leafDepthMat; // 叶卡剪影投影（镂空形状）
   const flowers = new THREE.InstancedMesh(flowerGeo, flowerMat, flowerCount);
-  trunks.castShadow = true;
-  foliages.castShadow = true;
-  leafTrunks.castShadow = true;
-  leafCrowns.castShadow = true;
+  flowers.castShadow = false;
 
   const dummy = new THREE.Object3D();
   // 伪随机确定性生成器
@@ -1752,20 +1729,139 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
     return (seed - 1) / 2147483646;
   };
 
-  // 粉彩森林：每棵树从明快秋色系随机取一色（点彩观感的关键），
-  // 再叠 ±8% 明度抖动——色相由 instanceColor 承担，材质色保持白。
+  // 粉彩森林：每棵树从明快秋色系随机取一色，再叠 ±8% 明度抖动。
   const crownPalette = [
     new THREE.Color(0xf2c94c), // 明黄
     new THREE.Color(0xeb8c34), // 暖橙
     new THREE.Color(0xe05248), // 珊瑚红
     new THREE.Color(0x6eb854), // 鲜绿
   ];
+  const broadleafPalette = [
+    ...crownPalette,
+    new THREE.Color(0xe7b43f),
+    new THREE.Color(0x7fb85b),
+    new THREE.Color(0xc9563e),
+  ];
+  const pinePalette = [
+    new THREE.Color(0x2f6b4b),
+    new THREE.Color(0x3c7a53),
+    new THREE.Color(0x4b895b),
+    new THREE.Color(0x2b5a43),
+    new THREE.Color(0x5c8a4c),
+    new THREE.Color(0x7d914e),
+  ];
+  const streetPalette = [
+    new THREE.Color(0x5f8f4e),
+    new THREE.Color(0x74a357),
+    new THREE.Color(0x4f7e49),
+    new THREE.Color(0x9ca64c),
+  ];
+  const teaPalette = [
+    new THREE.Color(0x5f934e),
+    new THREE.Color(0x72a45a),
+    new THREE.Color(0x4c7f49),
+    new THREE.Color(0x86ae5f),
+  ];
   const crownTint = new THREE.Color();
-  function setCrownTint(mesh: THREE.InstancedMesh, index: number): void {
-    crownTint.copy(crownPalette[Math.floor(rand() * crownPalette.length)]);
-    const brightness = 0.92 + rand() * 0.16;
+  function setTint(mesh: THREE.InstancedMesh, index: number, palette: THREE.Color[]): void {
+    crownTint.copy(palette[Math.floor(rand() * palette.length)]);
+    const brightness = 0.9 + rand() * 0.2;
     crownTint.multiplyScalar(brightness);
     mesh.setColorAt(index, crownTint);
+  }
+  function setCrownTint(mesh: THREE.InstancedMesh, index: number): void {
+    setTint(mesh, index, crownPalette);
+  }
+
+  interface TreeBatch {
+    variant: TreeVariant;
+    trunk: THREE.InstancedMesh;
+    crown: THREE.InstancedMesh;
+    count: number;
+    capacity: number;
+  }
+  function makeTreeBatches(
+    variants: TreeVariant[], trunkMaterial: THREE.Material, capacityPerVariant: number,
+  ): TreeBatch[] {
+    return variants.map(variant => {
+      const trunk = new THREE.InstancedMesh(variant.trunk, trunkMaterial, capacityPerVariant);
+      const crown = new THREE.InstancedMesh(variant.crown, leafMat, capacityPerVariant);
+      for (const mesh of [trunk, crown]) {
+        mesh.count = 0;
+        mesh.castShadow = true;
+        mesh.receiveShadow = true;
+        mesh.frustumCulled = false;
+        mesh.instanceMatrix.setUsage(THREE.StaticDrawUsage);
+        scene.add(mesh);
+      }
+      return { variant, trunk, crown, count: 0, capacity: capacityPerVariant };
+    });
+  }
+  const pineBatches = makeTreeBatches(
+    [8101, 8102, 8103, 8104].map(seedValue => createTreeVariant('pine', seedValue)),
+    trunkMat, 1600,
+  );
+  const broadleafBatches = makeTreeBatches(
+    [8201, 8202, 8203, 8204].map(seedValue => createTreeVariant('broadleaf', seedValue)),
+    trunkMat, 480,
+  );
+  const birchBatches = makeTreeBatches(
+    [8301, 8302, 8303].map(seedValue => createTreeVariant('birch', seedValue)),
+    birchMat, 900,
+  );
+
+  /** Lowest nearby rendered terrain sample so roots never hover on a slope. */
+  function treeBaseY(x: number, z: number): number {
+    const r = 0.72;
+    const min = Math.min(
+      landY(x, z), landY(x + r, z), landY(x - r, z), landY(x, z + r), landY(x, z - r),
+    );
+    return min - 0.1;
+  }
+
+  /**
+   * Place one tree variant. Trunk and crown share one matrix so the branches
+   * and leaf clusters are locked to the same origin; roots extend below the
+   * lowest local terrain sample and collision is registered immediately.
+   */
+  function placeTree(
+    batches: TreeBatch[], x: number, z: number, scale: number, palette: THREE.Color[],
+  ): boolean {
+    const start = Math.floor(rand() * batches.length);
+    let batch: TreeBatch | null = null;
+    for (let k = 0; k < batches.length; k++) {
+      const candidate = batches[(start + k) % batches.length];
+      if (candidate.count < candidate.capacity) {
+        batch = candidate;
+        break;
+      }
+    }
+    if (!batch) return false;
+    const ground = treeBaseY(x, z);
+    dummy.position.set(x, ground, z);
+    dummy.rotation.set((rand() - 0.5) * 0.1, rand() * Math.PI * 2, (rand() - 0.5) * 0.1);
+    dummy.scale.setScalar(scale);
+    dummy.updateMatrix();
+    const index = batch.count++;
+    batch.trunk.setMatrixAt(index, dummy.matrix);
+    batch.crown.setMatrixAt(index, dummy.matrix);
+    setTint(batch.crown, index, palette);
+    registerTreeCollider(
+      x, z,
+      Math.max(0.28, batch.variant.trunkRadius * scale * 0.96),
+      ground,
+      ground + batch.variant.height * scale,
+    );
+    return true;
+  }
+  function finalizeTreeBatches(): void {
+    for (const batch of [...pineBatches, ...broadleafBatches, ...birchBatches]) {
+      batch.trunk.count = batch.count;
+      batch.crown.count = batch.count;
+      batch.trunk.instanceMatrix.needsUpdate = true;
+      batch.crown.instanceMatrix.needsUpdate = true;
+      if (batch.crown.instanceColor) batch.crown.instanceColor.needsUpdate = true;
+    }
   }
 
   // 花海的独立抖动色（围绕 1.0，与季节花色相乘）。
@@ -1773,7 +1869,97 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
   // 草簇的田畴融合色（与季节草色相乘）。
   const grassJitter = new THREE.Color();
 
-  function isSafeForFoliage(x: number, z: number): boolean {
+  // ---------------------------------------------------------------------
+  // Sparse vegetation clearance grids. The scatter passes evaluate hundreds
+  // of thousands of candidate points; walking all smoothed road segments and
+  // solids per candidate was the main boot-time cost. Segments and building
+  // footprints are binned once into 32 m cells and queries only inspect the
+  // few entries in the point's own cell.
+  // ---------------------------------------------------------------------
+  const VEG_CELL = 32;
+  const VEG_MIN = -WORLD_HALF_SIZE - 100;
+  const VEG_COLS = Math.ceil((WORLD_HALF_SIZE * 2 + 200) / VEG_CELL) + 1;
+  const VEG_INDEX_EXTRA = 4.2;
+  interface VegRoadSeg {
+    roadId: string; ax: number; az: number; dx: number; dz: number; lenSq: number; clear: number;
+  }
+  const vegRoadCells = new Map<number, VegRoadSeg[]>();
+  const vegSolidCells = new Map<number, typeof solids[number][]>();
+  const vegKey = (x: number, z: number): number => {
+    const cx = Math.floor((x - VEG_MIN) / VEG_CELL);
+    const cz = Math.floor((z - VEG_MIN) / VEG_CELL);
+    return cx < 0 || cz < 0 || cx >= VEG_COLS || cz >= VEG_COLS ? -1 : cz * VEG_COLS + cx;
+  };
+  for (const road of ROADS) {
+    const clear = getRoadClearHalfWidth(road);
+    const count = road.closed ? road.nodes.length : road.nodes.length - 1;
+    for (let i = 0; i < count; i++) {
+      const a = road.nodes[i];
+      const b = road.nodes[(i + 1) % road.nodes.length];
+      const dx = b.x - a.x, dz = b.z - a.z;
+      const lenSq = dx * dx + dz * dz;
+      if (lenSq < 1) continue;
+      const seg: VegRoadSeg = { roadId: road.id, ax: a.x, az: a.z, dx, dz, lenSq, clear };
+      const reach = clear + VEG_INDEX_EXTRA;
+      const x0 = Math.floor((Math.min(a.x, b.x) - reach - VEG_MIN) / VEG_CELL);
+      const x1 = Math.floor((Math.max(a.x, b.x) + reach - VEG_MIN) / VEG_CELL);
+      const z0 = Math.floor((Math.min(a.z, b.z) - reach - VEG_MIN) / VEG_CELL);
+      const z1 = Math.floor((Math.max(a.z, b.z) + reach - VEG_MIN) / VEG_CELL);
+      for (let cz = Math.max(0, z0); cz <= Math.min(VEG_COLS - 1, z1); cz++) {
+        for (let cx = Math.max(0, x0); cx <= Math.min(VEG_COLS - 1, x1); cx++) {
+          const key = cz * VEG_COLS + cx;
+          const list = vegRoadCells.get(key);
+          if (list) list.push(seg);
+          else vegRoadCells.set(key, [seg]);
+        }
+      }
+    }
+  }
+  for (const site of solids) {
+    const reach = 6.0;
+    const x0 = Math.floor((site.x - site.halfX - reach - VEG_MIN) / VEG_CELL);
+    const x1 = Math.floor((site.x + site.halfX + reach - VEG_MIN) / VEG_CELL);
+    const z0 = Math.floor((site.z - site.halfZ - reach - VEG_MIN) / VEG_CELL);
+    const z1 = Math.floor((site.z + site.halfZ + reach - VEG_MIN) / VEG_CELL);
+    for (let cz = Math.max(0, z0); cz <= Math.min(VEG_COLS - 1, z1); cz++) {
+      for (let cx = Math.max(0, x0); cx <= Math.min(VEG_COLS - 1, x1); cx++) {
+        const key = cz * VEG_COLS + cx;
+        const list = vegSolidCells.get(key);
+        if (list) list.push(site);
+        else vegSolidCells.set(key, [site]);
+      }
+    }
+  }
+  function roadBlocked(x: number, z: number, selfId: string | null, extra: number): boolean {
+    const key = vegKey(x, z);
+    if (key < 0) return false;
+    const list = vegRoadCells.get(key);
+    if (!list) return false;
+    for (let i = 0; i < list.length; i++) {
+      const s = list[i];
+      if (selfId !== null && s.roadId === selfId) continue;
+      let t = ((x - s.ax) * s.dx + (z - s.az) * s.dz) / s.lenSq;
+      t = Math.max(0, Math.min(1, t));
+      const px = s.ax + s.dx * t;
+      const pz = s.az + s.dz * t;
+      const limit = s.clear + extra;
+      if ((x - px) * (x - px) + (z - pz) * (z - pz) < limit * limit) return true;
+    }
+    return false;
+  }
+  function solidBlocked(x: number, z: number, extra: number): boolean {
+    const key = vegKey(x, z);
+    if (key < 0) return false;
+    const list = vegSolidCells.get(key);
+    if (!list) return false;
+    for (let i = 0; i < list.length; i++) {
+      const b = list[i];
+      if (Math.abs(x - b.x) < b.halfX + extra && Math.abs(z - b.z) < b.halfZ + extra) return true;
+    }
+    return false;
+  }
+
+  function isSafeForFoliage(x: number, z: number, roadExtra = 0): boolean {
     if (TUNNEL_BORES.some(b => Math.abs(x - b.centerX) < b.halfSpan + 4 &&
       z > b.zStart - 12 && z < b.zEnd + 12)) return false;
     const y = getTerrainHeight(x, z);
@@ -1784,28 +1970,9 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
     if (isOnSandbarIsland(x, z) > 0.3 && Math.abs(x + 20) < 18) return false;
 
     // 避开所有道路（含路肩/人行道；闭合环路也要检查末段回到起点的那一段）
-    for (const road of ROADS) {
-      const clear = getRoadClearHalfWidth(road);
-      const clearSq = clear * clear;
-      const count = road.closed ? road.nodes.length : road.nodes.length - 1;
-      for (let i = 0; i < count; i++) {
-        const a = road.nodes[i];
-        const b = road.nodes[(i + 1) % road.nodes.length];
-        const dx = b.x - a.x;
-        const dz = b.z - a.z;
-        const lenSq = dx * dx + dz * dz;
-        if (lenSq < 1) continue;
-        const t = Math.max(0, Math.min(1, ((x - a.x) * dx + (z - a.z) * dz) / lenSq));
-        const px = a.x + t * dx;
-        const pz = a.z + t * dz;
-        const d2 = (x - px) * (x - px) + (z - pz) * (z - pz);
-        if (d2 < clearSq) return false;
-      }
-    }
+    if (roadBlocked(x, z, null, roadExtra)) return false;
     // 避开新增城市建筑（贴墙种树会穿进墙体）
-    for (const b of solids) {
-      if (Math.abs(x - b.x) < b.halfX + 2.6 && Math.abs(z - b.z) < b.halfZ + 2.6) return false;
-    }
+    if (solidBlocked(x, z, 2.6)) return false;
     if (viaductPiers.some(p => Math.hypot(x - p.x, z - p.z) < p.radius + 2.6)) return false;
     // 洞口前后留出净空：树冠不能从洞门两侧探进洞里（原先进出洞时会出现大片绿三角）
     if (
@@ -1826,29 +1993,18 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
     return true;
   }
 
-  let placedTrees = 0;
+  let placedPines = 0;
   let attempts = 0;
-  while (placedTrees < 1600 && attempts < 22000) {
+  while (placedPines < 2100 && attempts < 30000) {
     attempts++;
     const x = (rand() - 0.5) * 2120;
     const z = (rand() - 0.5) * 2080;
-    if (!isSafeForFoliage(x, z)) continue;
+    if (!isSafeForFoliage(x, z, 2.5)) continue;
 
     const y = landY(x, z);
-    const s = 0.55 + rand() * 1.3; // 高低错落的针叶林
-    dummy.position.set(x, y + 2.0 * s, z);
-    dummy.scale.set(s, s, s);
-    dummy.rotation.set(0, rand() * Math.PI * 2, 0);
-    dummy.updateMatrix();
-    trunks.setMatrixAt(placedTrees, dummy.matrix);
-
-    dummy.position.set(x, y + 6.2 * s, z);
-    dummy.rotation.z = 0.065 * Math.sin(x + z);
-    dummy.scale.y *= 1 + 0.11 * Math.cos(z);
-    dummy.updateMatrix();
-    foliages.setMatrixAt(placedTrees, dummy.matrix);
-    setCrownTint(foliages, placedTrees);
-    placedTrees++;
+    if (y < WATER_LEVEL + 1.0 || y > 150) continue;
+    const s = 0.5 + rand() * 1.15; // 高低错落的针叶林
+    if (placeTree(pineBatches, x, z, s, pinePalette)) placedPines++;
   }
 
   // 山地密林通道：剩余松树名额全部定向种在山道（mountain 类型路段）
@@ -1866,7 +2022,7 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
     }
   }
   let mtnTries = 0;
-  while (placedTrees < treeCount && mtnTries < 26000 && mtnSegs.length > 0) {
+  while (placedPines < PINE_TARGET && mtnTries < 42000 && mtnSegs.length > 0) {
     mtnTries++;
     const seg = mtnSegs[Math.floor(rand() * mtnSegs.length)];
     const len = Math.hypot(seg.dx, seg.dz);
@@ -1879,7 +2035,7 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
     const lateral = 8 + Math.pow(rand(), 1.5) * 120;
     const x = seg.ax + seg.dx * t - nz * lateral * side;
     const z = seg.az + seg.dz * t + nx * lateral * side;
-    if (!isSafeForFoliage(x, z)) continue;
+    if (!isSafeForFoliage(x, z, 2.2)) continue;
     const y = landY(x, z);
     if (y < 2.5 || y > 150) continue;
     // 坡面密林允许较陡的坡度（山道两侧的切坡也要长树）
@@ -1888,79 +2044,29 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
     const slope = Math.max(Math.abs(hx - y), Math.abs(hz - y)) / 2.2;
     if (slope > 1.9) continue;
     const s = 0.55 + rand() * 1.35;
-    dummy.position.set(x, y + 2.0 * s, z);
-    dummy.scale.set(s, s, s);
-    dummy.rotation.set(0, rand() * Math.PI * 2, 0);
-    dummy.updateMatrix();
-    trunks.setMatrixAt(placedTrees, dummy.matrix);
-
-    dummy.position.set(x, y + 6.2 * s, z);
-    dummy.rotation.z = 0.065 * Math.sin(x + z);
-    dummy.scale.y *= 1 + 0.11 * Math.cos(z);
-    dummy.updateMatrix();
-    foliages.setMatrixAt(placedTrees, dummy.matrix);
-    setCrownTint(foliages, placedTrees);
-    placedTrees++;
+    if (placeTree(pineBatches, x, z, s, pinePalette)) placedPines++;
   }
-  trunks.count = placedTrees;
-  foliages.count = placedTrees;
-  if (foliages.instanceColor) foliages.instanceColor.needsUpdate = true;
-  scene.add(trunks);
-  scene.add(foliages);
 
   // 团块状阔叶林：比满地同形针叶树更接近公路电影里的林缘与色块，
-  // 聚成林带而不是均匀撒点；秋季/春季由 foliageSecondary 换色。
+  // 聚成林带而不是均匀撒点；夏季/秋季由各株 instanceColor 做色块。
   let placedBroadleaf = 0;
   attempts = 0;
-  while (placedBroadleaf < broadleafCount && attempts < 30000) {
+  while (placedBroadleaf < BROADLEAF_TARGET && attempts < 46000) {
     attempts++;
     const x = (rand() - 0.5) * 2120;
     const z = (rand() - 0.5) * 2080;
-    if (!isSafeForFoliage(x, z)) continue;
+    if (!isSafeForFoliage(x, z, 2.0)) continue;
     const y = landY(x, z);
     if (y < WATER_LEVEL + 1.4 || y > 150) continue;
     const grove =
       Math.sin(x * 0.026 + 1.3) +
       Math.cos(z * 0.024 - 0.7) +
       Math.sin((x + z) * 0.015);
-    if (grove < 0.25) continue;
+    if (grove < 0.2) continue;
 
-    const s = 0.58 + rand() * 1.1; // 阔叶树高矮错落
-    dummy.position.set(x, y + 2.0 * s, z);
-    dummy.scale.set(s, s, s);
-    dummy.rotation.set(0, rand() * Math.PI * 2, 0);
-    dummy.updateMatrix();
-    leafTrunks.setMatrixAt(placedBroadleaf, dummy.matrix);
-
-    dummy.position.set(x, y + 5.1 * s, z);
-    dummy.scale.set(s * (1.02 + rand() * 0.24), s * (0.82 + rand() * 0.2), s * (1.02 + rand() * 0.24));
-    dummy.rotation.set(rand() * 0.22, rand() * Math.PI * 2, rand() * 0.22);
-    dummy.updateMatrix();
-    leafCrowns.setMatrixAt(placedBroadleaf, dummy.matrix);
-    setCrownTint(leafCrowns, placedBroadleaf);
-    placedBroadleaf++;
+    const s = 0.55 + rand() * 1.15; // 阔叶树高矮错落
+    if (placeTree(broadleafBatches, x, z, s, broadleafPalette)) placedBroadleaf++;
   }
-  // Reuse the seasonal canopy without disturbing the seeded forest layout.
-  for (const { x, z } of avenue) {
-    if (!isSafeForFoliage(x, z)) continue;
-    const y = landY(x, z);
-    const scale = 0.85 + Math.sin(z + x) * 0.09;
-    dummy.rotation.set(0, z, 0);
-    dummy.scale.setScalar(scale);
-    dummy.position.set(x, y + 2 * scale, z);
-    dummy.updateMatrix();
-    leafTrunks.setMatrixAt(placedBroadleaf, dummy.matrix);
-    dummy.position.y = y + 5 * scale;
-    dummy.scale.set(scale, scale * 1.2, scale);
-    dummy.updateMatrix();
-    setCrownTint(leafCrowns, placedBroadleaf);
-    leafCrowns.setMatrixAt(placedBroadleaf++, dummy.matrix);
-  }
-  leafTrunks.count = placedBroadleaf;
-  leafCrowns.count = placedBroadleaf;
-  if (leafCrowns.instanceColor) leafCrowns.instanceColor.needsUpdate = true;
-  scene.add(leafTrunks);
-  scene.add(leafCrowns);
 
   // 太极棋坪村周边油菜花海散点
   let placedFlowers = 0;
@@ -2015,34 +2121,11 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
   }
 
   function nearRoad(x: number, z: number, selfId: string | null, extra: number): boolean {
-    for (const road of ROADS) {
-      if (road.id === selfId) continue;
-      const needle = getRoadClearHalfWidth(road) + extra;
-      const needleSq = needle * needle;
-      const count = road.closed ? road.nodes.length : road.nodes.length - 1;
-      for (let i = 0; i < count; i++) {
-        const a = road.nodes[i];
-        const b = road.nodes[(i + 1) % road.nodes.length];
-        const dx = b.x - a.x;
-        const dz = b.z - a.z;
-        const lenSq = dx * dx + dz * dz;
-        if (lenSq < 1e-4) continue;
-        const t = Math.max(0, Math.min(1, ((x - a.x) * dx + (z - a.z) * dz) / lenSq));
-        const px = a.x + dx * t;
-        const pz = a.z + dz * t;
-        const ddx = x - px;
-        const ddz = z - pz;
-        if (ddx * ddx + ddz * ddz < needleSq) return true;
-      }
-    }
-    return false;
+    return roadBlocked(x, z, selfId, extra);
   }
 
   function inBuildingClear(x: number, z: number, extra: number): boolean {
-    for (const b of solids) {
-      if (Math.abs(x - b.x) < b.halfX + extra && Math.abs(z - b.z) < b.halfZ + extra) return true;
-    }
-    return false;
+    return solidBlocked(x, z, extra);
   }
 
   function inPortalClear(x: number, z: number, radius: number): boolean {
@@ -2264,12 +2347,12 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
   finalizeInstanced(dotMesh, dotN);
   if (dotMesh.instanceColor) dotMesh.instanceColor.needsUpdate = true;
 
-  // 灌木：点彩叶卡小簇（与树冠同款渲染），不再是光滑 Icosahedron 气球。
-  const shrubMesh = addInstanced(crownGeo, leafMat, 2100, true, true);
-  shrubMesh.customDepthMaterial = leafDepthMat;
+  // 灌木：实心低多边形叶团，和树冠共用材质，体积感完整。
+  const shrubGeo = createShrubGeometry(7301);
+  const shrubMesh = addInstanced(shrubGeo, leafMat, 3000, true, true);
   let shrubN = 0;
   vegTries = 0;
-  while (shrubN < 1520 && vegTries < 30000) {
+  while (shrubN < 2300 && vegTries < 36000) {
     vegTries++;
     let x: number;
     let z: number;
@@ -2286,16 +2369,16 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
     const y = getTerrainHeight(x, z);
     if (y < WATER_LEVEL + 0.9 || y > 25.5) continue;
     if (terrainSlope(x, z, y) > 1.0) continue;
-    const s = 0.16 + vrand() * 0.2; // 冠几何宽约 5.6 → 灌木宽 0.9~2m
-    dummy.position.set(x, y + s * 2.0, z);
-    dummy.rotation.set((vrand() - 0.5) * 0.3, vrand() * Math.PI * 2, (vrand() - 0.5) * 0.3);
-    dummy.scale.set(s, s * 0.75, s);
+    const s = 0.72 + vrand() * 0.62; // 几何原点在根部，宽约 1.4~2.7m
+    dummy.position.set(x, y - 0.04, z);
+    dummy.rotation.set(0, vrand() * Math.PI * 2, 0);
+    dummy.scale.set(s * (0.85 + vrand() * 0.3), s * (0.8 + vrand() * 0.3), s * (0.85 + vrand() * 0.3));
     dummy.updateMatrix();
     shrubMesh.setMatrixAt(shrubN, dummy.matrix);
     setCrownTint(shrubMesh, shrubN);
     shrubN++;
   }
-  finalizeInstanced(shrubMesh, shrubN);
+  // 灌木的最终 count 在道路树墙补种之后统一提交（见 finalizeInstanced）。
 
   // 山岩与溪石
   const rockMat = new THREE.MeshStandardMaterial({
@@ -2476,32 +2559,16 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
   finalizeInstanced(bambooStalkMesh, bambooStalkN);
   finalizeInstanced(bambooLeafMesh, bambooLeafN);
 
-  // 香樟/城市行道树：白桦细干 + 点彩叶卡树冠，与阔叶林完全同款渲染。
-  const camphorTrunkMesh = addInstanced(birchGeo, birchMat, 280, true, true);
-  const camphorCrownMesh = addInstanced(crownGeo, leafMat, 300, true, true);
-  camphorCrownMesh.customDepthMaterial = leafDepthMat;
-  let camphorN = 0;
-  let camphorCrownN = 0;
-  const placeCamphor = (x: number, z: number, y: number, size = 1): boolean => {
-    if (camphorN >= 275 || camphorCrownN + 1 > 300) return false;
-    const scale = (0.66 + vrand() * 0.64) * size;
-    const trunkH = (4.2 + vrand() * 1.7) * scale;
-    // 白桦几何总高 4.6、原点在树基，按 trunkH 等比缩放。
-    dummy.position.set(x, y - 0.06, z);
-    dummy.rotation.set(0, vrand() * Math.PI * 2, 0);
-    dummy.scale.set(scale * 0.92, trunkH / 4.6, scale * 0.92);
-    dummy.updateMatrix();
-    camphorTrunkMesh.setMatrixAt(camphorN, dummy.matrix);
-    // 单个叶卡冠骑在枝干顶端，尺寸略随机。
-    dummy.position.set(x, y + trunkH * 0.9, z);
-    dummy.rotation.set(0, vrand() * Math.PI * 2, 0);
-    dummy.scale.set(scale * (1.05 + vrand() * 0.25), scale * (0.9 + vrand() * 0.2), scale * (1.05 + vrand() * 0.25));
-    dummy.updateMatrix();
-    camphorCrownMesh.setMatrixAt(camphorCrownN, dummy.matrix);
-    setCrownTint(camphorCrownMesh, camphorCrownN);
-    camphorCrownN++;
-    camphorN++;
-    return true;
+  // 香樟/城市行道树：浅色白桦枝干 + 3D 叶团，沿街道弧线成排。
+  let placedBirch = 0;
+  const placeCamphor = (x: number, z: number, size = 1): boolean => {
+    if (placedBirch >= BIRCH_TARGET) return false;
+    const scale = (0.6 + vrand() * 0.42) * size;
+    if (placeTree(birchBatches, x, z, scale, streetPalette)) {
+      placedBirch++;
+      return true;
+    }
+    return false;
   };
 
   const streetTreeRoads = ROADS
@@ -2550,7 +2617,7 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
     for (const side of [-1, 1]) {
       const spacing = 36;
       for (let dist = side > 0 ? 11 : 29; dist < total - 5; dist += spacing) {
-        if (camphorN >= 190) break;
+        if (placedBirch >= 300) break;
         let seg = segs[0];
         for (const s of segs) {
           if (dist >= s.start && dist < s.start + s.len) {
@@ -2563,7 +2630,7 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
         if (nodeY > 3.3) continue;
         const nx = seg.dx / seg.len;
         const nz = seg.dz / seg.len;
-        const lateral = (road.width * 0.5 + getRoadStyle(road).shoulderWidth + 1.55) * side;
+        const lateral = (road.width * 0.5 + getRoadStyle(road).shoulderWidth + 2.4) * side;
         const x = seg.ax + seg.dx * t - nz * lateral;
         const z = seg.az + seg.dz * t + nx * lateral;
         if (nearRoad(x, z, road.id, 3.4)) continue;
@@ -2571,12 +2638,12 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
         const y = getTerrainHeight(x, z);
         if (y < WATER_LEVEL + 1.0 || y > 22) continue;
         if (terrainSlope(x, z, y) > 0.92) continue;
-        placeCamphor(x, z, y, 0.92);
+        placeCamphor(x, z, 0.92);
       }
     }
   }
   vegTries = 0;
-  while (camphorN < 262 && vegTries < 9000) {
+  while (placedBirch < 360 && vegTries < 12000) {
     vegTries++;
     let x: number;
     let z: number;
@@ -2596,14 +2663,12 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
     if (terrainSlope(x, z, y) > 0.95) continue;
     const grove = Math.sin(x * 0.024 + 0.8) + Math.cos(z * 0.022 + 1.1);
     if (grove < 0.15) continue;
-    placeCamphor(x, z, y, 0.95);
+    placeCamphor(x, z, 0.95);
   }
-  finalizeInstanced(camphorTrunkMesh, camphorN);
-  finalizeInstanced(camphorCrownMesh, camphorCrownN);
 
-  // 岚山云雾茶垄：点彩叶卡矮簇沿山坡成行，与全图树木同材质语言。
-  const teaMesh = addInstanced(crownGeo, leafMat, 880, true, true);
-  teaMesh.customDepthMaterial = leafDepthMat;
+  // 岚山云雾茶垄：矮小 3D 茶丛沿山坡成行，颜色保持绿茶色系。
+  const teaGeo = createTeaBushGeometry(9201);
+  const teaMesh = addInstanced(teaGeo, leafMat, 1500, true, true);
   let teaN = 0;
   const teaPatches = [
     { x0: -335, x1: -262, z0: -648, z1: -584 },
@@ -2612,8 +2677,8 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
   ];
   for (const patch of teaPatches) {
     let row = 0;
-    for (let gz = patch.z0; gz <= patch.z1 && teaN < 840; gz += 2.05, row++) {
-      for (let gx = patch.x0 + (row % 2) * 1.05; gx <= patch.x1 && teaN < 840; gx += 2.2) {
+    for (let gz = patch.z0; gz <= patch.z1 && teaN < 1400; gz += 2.05, row++) {
+      for (let gx = patch.x0 + (row % 2) * 1.05; gx <= patch.x1 && teaN < 1400; gx += 2.2) {
         const jx = gx + (vrand() - 0.5) * 0.5;
         const jz = gz + (vrand() - 0.5) * 0.42;
         if (!isSafeForFoliage(jx, jz)) continue;
@@ -2621,68 +2686,51 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
         if (y < 3.2 || y > 95) continue;
         if (terrainSlope(jx, jz, y) > 1.12) continue;
         if (vrand() < 0.14) continue;
-        const s = 0.14 + vrand() * 0.1; // 冠几何缩成 0.8~1.3m 宽的茶垄团
-        dummy.position.set(jx, y + s * 2.0, jz);
+        const s = 0.62 + vrand() * 0.3; // 3D 茶丛，贴地成垄
+        dummy.position.set(jx, y - 0.04, jz);
         dummy.rotation.set(0, vrand() * Math.PI * 2, 0);
-        dummy.scale.set(s * (1.05 + vrand() * 0.25), s * 0.8, s * (1.05 + vrand() * 0.25));
+        dummy.scale.set(s * (1.0 + vrand() * 0.25), s * (0.78 + vrand() * 0.2), s * (1.0 + vrand() * 0.25));
         dummy.updateMatrix();
         teaMesh.setMatrixAt(teaN, dummy.matrix);
-        setCrownTint(teaMesh, teaN);
+        setTint(teaMesh, teaN, teaPalette);
         teaN++;
       }
     }
   }
   finalizeInstanced(teaMesh, teaN);
 
-  // 路侧树墙：沿街道/山道以 ~5.5m 间距成排种植（AOR 的核心种植法），
-  // 树冠宽 5~7m 彼此搭接，形成连续 canopy。
-  // 每路按长度分配配额（len/5.5），保证全图每条街/山道都能排满。
-  const GROVE_CAP = 2000;
-  const ROW_CAP = 1750;
-  const groveTrunkMesh = addInstanced(birchGeo, birchMat, GROVE_CAP, true, true);
-  const groveCrownMesh = addInstanced(crownGeo, leafMat, GROVE_CAP, true, true);
-  groveCrownMesh.customDepthMaterial = leafDepthMat;
-  let groveN = 0;
+  // 路侧树墙：沿街道/山道以 ~5.5m 间距成排种植，树冠彼此搭接成连续
+  // canopy。新树沿弯曲的道路中心线和两侧坡面摆放，不再悬在旧坐标上。
+  const ROW_LIMIT = BIRCH_TARGET - 220;
   const placeGroveTree = (x: number, z: number, s: number): boolean => {
-    if (groveN >= GROVE_CAP - 2) return false;
-    const ty = getTerrainHeight(x, z);
+    if (placedBirch >= BIRCH_TARGET) return false;
+    const ty = landY(x, z);
     if (ty < WATER_LEVEL + 1.0 || ty > 30) return false;
     if (terrainSlope(x, z, ty) > 1.3) return false;
-    dummy.position.set(x, ty - 0.06, z);
-    dummy.rotation.set(0, vrand() * Math.PI * 2, 0);
-    dummy.scale.set(s, s, s);
-    dummy.updateMatrix();
-    groveTrunkMesh.setMatrixAt(groveN, dummy.matrix);
-    dummy.position.set(x, ty + 5.1 * s * 0.92, z);
-    dummy.scale.set(s * (1.05 + vrand() * 0.3), s * (0.85 + vrand() * 0.25), s * (1.05 + vrand() * 0.3));
-    dummy.rotation.set((vrand() - 0.5) * 0.2, vrand() * Math.PI * 2, (vrand() - 0.5) * 0.2);
-    dummy.updateMatrix();
-    groveCrownMesh.setMatrixAt(groveN, dummy.matrix);
-    setCrownTint(groveCrownMesh, groveN);
-    groveN++;
-    return true;
+    if (placeTree(birchBatches, x, z, s, broadleafPalette)) {
+      placedBirch++;
+      return true;
+    }
+    return false;
   };
-  // 沿路逐段行走种树：街道与山道两侧，间距 5.5m，冠子彼此搭接成墙。
-  // 每条路按长度算配额（len/5.5），全部道路都能排上；路序随机只影响
-  // 预算耗尽时谁少种一两棵，不会出现整条街光秃。
   const rowRoads = ROADS
     .filter((r) => r.kind === 'street' || r.kind === 'mountain')
     .map((r) => ({ r, k: vrand() }))
     .sort((a, b) => a.k - b.k)
     .map((e) => e.r);
   for (const road of rowRoads) {
-    if (groveN >= ROW_CAP) break;
+    if (placedBirch >= ROW_LIMIT) break;
     const segCount = road.closed ? road.nodes.length : road.nodes.length - 1;
-    let totalLen = 0; // 先量全长，得到该路应种棵数
+    let totalLen = 0;
     for (let i = 0; i < segCount; i++) {
       const a = road.nodes[i];
       const b = road.nodes[(i + 1) % road.nodes.length];
       totalLen += Math.hypot(b.x - a.x, b.z - a.z);
     }
-    const quota = Math.max(3, Math.min(150, Math.round(totalLen / 5.5)));
+    const quota = Math.max(3, Math.min(190, Math.round(totalLen / 5.5)));
     let roadPlaced = 0;
     let carry = vrand() * 5.5;
-    for (let i = 0; i < segCount && groveN < ROW_CAP && roadPlaced < quota; i++) {
+    for (let i = 0; i < segCount && placedBirch < ROW_LIMIT && roadPlaced < quota; i++) {
       const a = road.nodes[i];
       const b = road.nodes[(i + 1) % road.nodes.length];
       const dx = b.x - a.x;
@@ -2691,26 +2739,26 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
       if (len < 1) continue;
       const nx = dx / len;
       const nz = dz / len;
-      for (let d = carry; d < len && groveN < ROW_CAP && roadPlaced < quota; d += 5.5) {
+      for (let d = carry; d < len && placedBirch < ROW_LIMIT && roadPlaced < quota; d += 5.5) {
         const side = vrand() < 0.5 ? -1 : 1;
-        const lateral = getRoadClearHalfWidth(road) + 3.2 + vrand() * 5;
+        const lateral = getRoadClearHalfWidth(road) + 4.8 + vrand() * 5.5;
         const x = a.x + dx * d - nz * lateral * side;
         const z = a.z + dz * d + nx * lateral * side;
-        if (nearRoad(x, z, road.id, 2.2)) continue;
-        if (!isSafeForFoliage(x, z)) continue;
-        if (vrand() < 0.1) continue; // 少量留口，避免密不透风
-        if (placeGroveTree(x, z, 0.7 + vrand() * 0.55)) {
+        if (nearRoad(x, z, road.id, 3.6)) continue;
+        if (!isSafeForFoliage(x, z, 1.2)) continue;
+        if (vrand() < 0.08) continue;
+        if (placeGroveTree(x, z, 0.58 + vrand() * 0.5)) {
           roadPlaced++;
-          // 排内偶补一丛灌木，填住树下地面
-          if (vrand() < 0.3 && shrubN < 2080) {
-            const bx = x - nz * 2.2 * side + (vrand() - 0.5) * 3;
-            const bz = z + nx * 2.2 * side + (vrand() - 0.5) * 3;
-            const by = getTerrainHeight(bx, bz);
-            const bs = 0.14 + vrand() * 0.16;
+          // 排内补丛灌木，填住树下地面
+          if (vrand() < 0.34 && shrubN < 2960) {
+            const bx = x - nz * 2.0 * side + (vrand() - 0.5) * 3;
+            const bz = z + nx * 2.0 * side + (vrand() - 0.5) * 3;
+            const by = landY(bx, bz);
+            const bs = 0.72 + vrand() * 0.5;
             if (by > WATER_LEVEL + 0.8 && terrainSlope(bx, bz, by) < 1.0) {
-              dummy.position.set(bx, by + bs * 2.0, bz);
-              dummy.rotation.set((vrand() - 0.5) * 0.3, vrand() * Math.PI * 2, (vrand() - 0.5) * 0.3);
-              dummy.scale.set(bs, bs * 0.75, bs);
+              dummy.position.set(bx, by - 0.04, bz);
+              dummy.rotation.set(0, vrand() * Math.PI * 2, 0);
+              dummy.scale.set(bs, bs * 0.85, bs);
               dummy.updateMatrix();
               shrubMesh.setMatrixAt(shrubN, dummy.matrix);
               setCrownTint(shrubMesh, shrubN);
@@ -2742,7 +2790,7 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
       z: a.z + dz * t + (dx / len) * lateral * side,
     };
   };
-  while (groveN < GROVE_CAP - 1 && groveTries2 < 14000) {
+  while (placedBirch < BIRCH_TARGET && groveTries2 < 20000) {
     groveTries2++;
     let x: number;
     let z: number;
@@ -2757,20 +2805,19 @@ export function buildWorld(scene: THREE.Scene, renderer: THREE.WebGLRenderer): W
     }
     if (!isSafeForFoliage(x, z)) continue;
     if (nearRoad(x, z, null, 3.2)) continue;
-    const y = getTerrainHeight(x, z);
+    const y = landY(x, z);
     if (y < WATER_LEVEL + 1.2 || y > 28) continue;
     if (terrainSlope(x, z, y) > 0.9) continue;
     const tuft = 2 + Math.floor(vrand() * 3);
-    for (let k = 0; k < tuft && groveN < GROVE_CAP - 2; k++) {
+    for (let k = 0; k < tuft && placedBirch < BIRCH_TARGET; k++) {
       const tx = x + (vrand() - 0.5) * 7.5;
       const tz = z + (vrand() - 0.5) * 7.5;
-      const s = 0.55 + vrand() * 1.05;
+      const s = 0.58 + vrand() * 0.95;
       placeGroveTree(tx, tz, s);
     }
   }
-  finalizeInstanced(groveTrunkMesh, groveN);
-  finalizeInstanced(groveCrownMesh, groveN);
-  if (groveCrownMesh.instanceColor) groveCrownMesh.instanceColor.needsUpdate = true;
+  finalizeTreeBatches();
+  finalizeInstanced(shrubMesh, shrubN);
 
   // 9. PR 特技点、藏锋旧馆、赛道检查点标记
   const stuntMeshes: THREE.Mesh[] = [];

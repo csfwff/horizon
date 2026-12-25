@@ -4,7 +4,12 @@ import { RACE_EVENTS } from '../src/data/events';
 import { VEHICLES } from '../src/data/vehicles';
 import { solids, roundSites, palace } from '../src/world/sites';
 import { getRoadShoulderHalfWidth, getRoadTopOffset } from '../src/world/roadStyle';
-import { getTerrainHeight, sampleDrivingSurface } from '../src/world/terrain';
+import {
+  getTerrainHeight,
+  getTerrainMeshHeights,
+  sampleDrivingSurface,
+  TERRAIN_MESH_SEGMENTS,
+} from '../src/world/terrain';
 import { driveWithContacts } from '../src/world/contacts';
 
 const issues = new Map<string, string>();
@@ -23,20 +28,19 @@ for (const [i, b] of solids.entries()) {
   for (const c of roundSites) check(distance(c.x, c.z, b) > c.radius, 'landmark collision', b.x, b.z);
 }
 
-// Reconstruct the two PlaneGeometry triangles per cell, including their
-// diagonal. Checking getTerrainHeight at the wheel alone misses long faces.
-const spacing = 2 * WORLD_HALF_SIZE / 240;
-const vertices = new Map<number, number>();
+// Reconstruct the rendered terrain's two triangles per cell, including the
+// diagonal. The shared grid in terrain.ts is the same one worldBuilder renders.
+const spacing = 2 * WORLD_HALF_SIZE / TERRAIN_MESH_SEGMENTS;
+const meshHeights = getTerrainMeshHeights();
+const meshStride = TERRAIN_MESH_SEGMENTS + 1;
 function height(i: number, j: number) {
-  const key = i + 241 * j;
-  if (!vertices.has(key)) {
-    vertices.set(key, getTerrainHeight(i * spacing - WORLD_HALF_SIZE, j * spacing - WORLD_HALF_SIZE));
-  }
-  return vertices.get(key)!;
+  return meshHeights[j * meshStride + i];
 }
 function triangleHeight(x: number, z: number) {
   const a = (x + WORLD_HALF_SIZE) / spacing, b = (z + WORLD_HALF_SIZE) / spacing;
-  const i = Math.floor(a), j = Math.floor(b), u = a - i, v = b - j;
+  const i = Math.max(0, Math.min(TERRAIN_MESH_SEGMENTS - 1, Math.floor(a)));
+  const j = Math.max(0, Math.min(TERRAIN_MESH_SEGMENTS - 1, Math.floor(b)));
+  const u = Math.max(0, Math.min(1, a - i)), v = Math.max(0, Math.min(1, b - j));
   return u + v < 1
     ? height(i, j) * (1 - u - v) + height(i + 1, j) * u + height(i, j + 1) * v
     : height(i + 1, j + 1) * (u + v - 1) + height(i + 1, j) * (1 - v) + height(i, j + 1) * (1 - u);

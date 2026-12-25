@@ -2,6 +2,7 @@ import { LANDMARKS, PR_STUNTS, WEST_TUNNEL } from '../data/worldConfig';
 import { ACHIEVEMENTS, ACHIEVEMENT_CATEGORIES } from '../data/achievements';
 import { RACE_EVENTS } from '../data/events';
 import { SEASONS, VEHICLES } from '../data/vehicles';
+import { drawFullMap, drawMinimap } from './worldMap';
 import type {
   AchievementDef,
   GameMode,
@@ -30,6 +31,7 @@ export interface HudCallbacks {
   onToggleMute: (muted: boolean) => void;
   onToggleReducedMotion: (reduced: boolean) => void;
   onResetCar: () => void;
+  onMapToggle: () => void;
   onTouchInput: (
     key: 'throttle' | 'brake' | 'left' | 'right' | 'handbrake',
     pressed: boolean,
@@ -50,7 +52,7 @@ const PHOTO_FILTERS: { id: PhotoFilter; label: string; hint: string }[] = [
 const TELEPORTS: { label: string; note: string; value: string }[] = [
   { label: '赤龙飞渡', note: '红桥南岸 · 江声入耳', value: '-20,95,3.14159' },
   { label: '1932 铁笛旧驿', note: '直线驿道 · 老月台', value: '-140,-130,1.5708' },
-  { label: '岚山盘道', note: '山脚起弯 · 长坡', value: '13,-141,3.14159' },
+  { label: '岚山盘道', note: '半山云杉 · 连续发卡弯', value: '6.5,-799.0,-3.115' },
   { label: '卧舟水洞', note: '南口洞天 · 湖山在望', value: '-204,-940,3.14159' },
   { label: '瑶镜天湖', note: '南岸雪堤 · 冬季冰面', value: '-173,-925,3.14159' },
   { label: '梦华千宫', note: '万象风华台前', value: '675,690,0' },
@@ -233,6 +235,15 @@ export class HudManager {
   private zoneBadgeEl!: HTMLElement;
   private modeHintEl!: HTMLElement;
   private speedHudEl!: HTMLElement;
+  private minimapButton!: HTMLButtonElement;
+  private minimapCanvas!: HTMLCanvasElement;
+  private mapScreenEl!: HTMLElement;
+  private mapCanvas!: HTMLCanvasElement;
+  private mapLocationEl!: HTMLElement;
+  private mapCloseButton!: HTMLButtonElement;
+  private mapScrimEl!: HTMLElement;
+  private mapOpen = false;
+  private lastMapDraw = 0;
 
   private titlePoemEl!: HTMLElement;
   private titleSeasonLineEl!: HTMLElement;
@@ -350,6 +361,12 @@ export class HudManager {
           </div>
         </div>
 
+        <button class="minimap-button" id="btn-minimap" type="button" aria-label="打开青川舆图（Tab）">
+          <canvas id="minimap-canvas" width="480" height="480" aria-hidden="true"></canvas>
+          <span class="minimap-north" aria-hidden="true">北</span>
+          <span class="minimap-caption"><b>舆图</b><kbd>Tab</kbd></span>
+        </button>
+
         <div class="skill-pill" id="skill-pill">
           <span id="skill-text">御风连携</span>
           <b id="skill-combo">×1.0</b>
@@ -360,7 +377,7 @@ export class HudManager {
         </button>
 
         <div class="mode-hint" id="mode-hint">
-          <span class="hint-key">H</span><span>隐藏界面</span><i></i><span class="hint-key">Esc</span><span>行旅暂歇</span>
+          <span class="hint-key">H</span><span>隐藏界面</span><i></i><span class="hint-key">Tab</span><span>山河舆图</span><i></i><span class="hint-key">Esc</span><span>行旅暂歇</span>
         </div>
 
         <div class="trip-log" id="trip-log" aria-live="polite"></div>
@@ -571,6 +588,7 @@ export class HudManager {
                   <div><kbd>V</kbd><span>打开行旅规划 · 换车</span></div>
                   <div><kbd>C</kbd><span>切换视角：跟车 / 远景 / 座舱 / 俯瞰</span></div>
                   <div><kbd>P</kbd><span>山野留影</span></div>
+                  <div><kbd>Tab</kbd><span>打开 / 合上青川舆图</span></div>
                   <div><kbd>H</kbd><span>完全隐藏 / 恢复驾驶界面</span></div>
                   <div><kbd>1</kbd><kbd>2</kbd><kbd>3</kbd><kbd>4</kbd><span>春 / 夏 / 秋 / 冬</span></div>
                   <div><kbd>M</kbd><span>电台开关</span></div>
@@ -582,6 +600,35 @@ export class HudManager {
           </div>
         </section>
       </div>
+
+      <section class="map-screen" id="map-screen" role="dialog" aria-modal="true" aria-labelledby="map-title" hidden>
+        <div class="map-scrim" id="map-scrim"></div>
+        <div class="map-sheet">
+          <header class="map-head">
+            <div class="map-title-block">
+              <small>青川行旅 · 山河总图</small>
+              <h2 id="map-title">青川舆图</h2>
+            </div>
+            <div class="map-head-meta">
+              <span class="map-location" id="map-location">霁溪近郊</span>
+              <button class="map-close" id="btn-map-close" type="button">合卷 <kbd>Tab</kbd></button>
+            </div>
+          </header>
+          <div class="map-frame">
+            <canvas id="world-map-canvas" width="1600" height="1600" aria-label="青川开放世界地形、路网与地标地图"></canvas>
+          </div>
+          <footer class="map-foot">
+            <div class="map-legend">
+              <span><i class="map-key map-key-road"></i>道路</span>
+              <span><i class="map-key map-key-express"></i>高速 / 快速路</span>
+              <span><i class="map-key map-key-tunnel"></i>隧道</span>
+              <span><i class="map-key map-key-water"></i>江溪与湖泊</span>
+              <span><i class="map-key map-key-player"></i>当前位置</span>
+            </div>
+            <span class="map-source">参考 OpenStreetMap / Terrarium 地形重建 · 地名为虚构</span>
+          </footer>
+        </div>
+      </section>
 
       <div class="photo-ui" id="photo-ui">
         <div class="photo-brand"><small>双星渡 · 青川行记</small><span>山野留影</span></div>
@@ -630,6 +677,13 @@ export class HudManager {
     this.zoneBadgeEl = q('#zone-badge');
     this.modeHintEl = q('#mode-hint');
     this.speedHudEl = q('#hud-speed');
+    this.minimapButton = q<HTMLButtonElement>('#btn-minimap');
+    this.minimapCanvas = q<HTMLCanvasElement>('#minimap-canvas');
+    this.mapScreenEl = q('#map-screen');
+    this.mapCanvas = q<HTMLCanvasElement>('#world-map-canvas');
+    this.mapLocationEl = q('#map-location');
+    this.mapCloseButton = q<HTMLButtonElement>('#btn-map-close');
+    this.mapScrimEl = q('#map-scrim');
 
     this.titlePoemEl = q('#title-poem');
     this.titleSeasonLineEl = q('#title-season-line');
@@ -687,6 +741,15 @@ export class HudManager {
   }
 
   private bindEvents(): void {
+    this.minimapButton.addEventListener('click', (event) => {
+      event.stopPropagation();
+      this.cb.onMapToggle();
+    });
+    this.mapCloseButton.addEventListener('click', (event) => {
+      event.stopPropagation();
+      this.cb.onMapToggle();
+    });
+    this.mapScrimEl.addEventListener('click', () => this.cb.onMapToggle());
     this.root.querySelector('#btn-start-game')?.addEventListener('click', (event) => {
       event.stopPropagation();
       this.cb.onStartGame();
@@ -996,6 +1059,44 @@ export class HudManager {
     this.raceHudRouteEl.textContent = event.name;
   }
 
+  public setMapOpen(open: boolean): void {
+    if (this.mapOpen === open) return;
+    this.mapOpen = open;
+    this.root.classList.toggle('map-open', open);
+    this.mapScreenEl.hidden = !open;
+    if (open) {
+      this.lastMapDraw = 0;
+      this.mapCloseButton.focus({ preventScroll: true });
+    } else {
+      this.mapCloseButton.blur();
+    }
+  }
+
+  public isMapOpen(): boolean {
+    return this.mapOpen;
+  }
+
+  private drawMaps(t: TelemetryState, progress: GameProgress): void {
+    const nowMs = performance.now();
+    if (nowMs - this.lastMapDraw < 90) return;
+    this.lastMapDraw = nowMs;
+    const raceEvent = progress.raceActive ? this.raceEvent : null;
+    drawMinimap(
+      this.minimapCanvas,
+      { x: t.x, z: t.z, headingRad: t.headingRad },
+      raceEvent, progress.raceCheckpointIdx, progress.raceActive,
+    );
+    if (this.mapOpen) {
+      drawFullMap(this.mapCanvas, {
+        player: { x: t.x, z: t.z, headingRad: t.headingRad },
+        raceEvent, nextCheckpoint: progress.raceCheckpointIdx,
+        raceActive: progress.raceActive,
+        locationName: this.zoneNameEl.textContent ?? '',
+      });
+      this.mapLocationEl.textContent = this.zoneNameEl.textContent ?? '青川';
+    }
+  }
+
   public refreshProgression(progress: GameProgress, activeRaceId: RaceEventId | null): void {
     for (const card of this.raceCards) {
       const id = card.dataset.race as RaceEventId;
@@ -1263,6 +1364,8 @@ export class HudManager {
       this.lastCredits = credits;
       this.pauseCreditsEl.textContent = credits;
     }
+
+    this.drawMaps(t, progress);
   }
 }
 

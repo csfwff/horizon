@@ -1,7 +1,42 @@
-import { RACE_CHECKPOINTS } from './worldConfig';
+import { RACE_CHECKPOINTS, ROADS } from './worldConfig';
 import type { RaceEventDef, RaceEventId, RaceRecord } from '../types/game';
 
 export const DEFAULT_RACE_ID: RaceEventId = 'shanhe_circuit';
+
+interface CheckpointLike { x: number; z: number; width: number }
+
+// Road centrelines are smoothed at load time. Checkpoints authored against
+// the raw corner nodes would otherwise sit 10–20 m inside a rounded bend
+// (outside the gate radius), so snap them onto the road the race uses.
+function snapCheckpoints(roadId: string, checkpoints: CheckpointLike[]): CheckpointLike[] {
+  const road = ROADS.find((item) => item.id === roadId);
+  if (!road) return checkpoints;
+  const nodes = road.nodes;
+  const count = road.closed ? nodes.length : nodes.length - 1;
+  return checkpoints.map((cp) => {
+    let best = Infinity;
+    let bx = cp.x;
+    let bz = cp.z;
+    for (let i = 0; i < count; i++) {
+      const a = nodes[i];
+      const b = nodes[(i + 1) % nodes.length];
+      const dx = b.x - a.x;
+      const dz = b.z - a.z;
+      const lenSq = dx * dx + dz * dz;
+      if (lenSq < 1e-8) continue;
+      const t = Math.max(0, Math.min(1, ((cp.x - a.x) * dx + (cp.z - a.z) * dz) / lenSq));
+      const px = a.x + dx * t;
+      const pz = a.z + dz * t;
+      const dist = (cp.x - px) ** 2 + (cp.z - pz) ** 2;
+      if (dist < best) {
+        best = dist;
+        bx = px;
+        bz = pz;
+      }
+    }
+    return { ...cp, x: Math.round(bx * 100) / 100, z: Math.round(bz * 100) / 100 };
+  });
+}
 
 /**
  * 各赛事共用同一套计时、检查点与结算逻辑：
@@ -29,14 +64,14 @@ export const RACE_EVENTS: RaceEventDef[] = [
     kicker: '丹霞计时',
     description: '自霁州西口折入赤壁野径，越过丹霞断崖跳台，沿砂石山壁绕回；六处检查点。',
     start: { x: -520, z: 560, heading: Math.atan2(-40, 120) },
-    checkpoints: [
+    checkpoints: snapCheckpoints('southwest_offroad', [
       { x: -560, z: 680, width: 19 },
       { x: -640, z: 820, width: 19 },
       { x: -800, z: 880, width: 18 },
       { x: -950, z: 820, width: 18 },
       { x: -980, z: 480, width: 18 },
       { x: -560, z: 420, width: 18 },
-    ],
+    ]),
     starTimes: [125, 95, 72],
     rivalPace: 19,
     rewardFame: 1600,
@@ -67,14 +102,14 @@ export const RACE_EVENTS: RaceEventDef[] = [
     kicker: '霁川 · 穿城冲刺',
     description: '从青鸾桥南口向北，越过桥脊，冲向江北路口。过桥后留出刹车距离。',
     start: { x: -75, z: 112, heading: Math.PI },
-    checkpoints: [
+    checkpoints: snapCheckpoints('qingluan_bridge', [
       { x: -74, z: 100, width: 14 },
       { x: -78, z: 60, width: 14 },
       { x: -97, z: 10, width: 14 },
       { x: -112, z: -30, width: 14 },
       { x: -117, z: -58, width: 14 },
       { x: -118, z: -70, width: 16 },
-    ],
+    ]),
     starTimes: [9, 6, 5],
     rivalPace: 48,
     rewardFame: 1100,

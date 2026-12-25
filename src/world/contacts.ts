@@ -2,6 +2,7 @@ import type { Vector3 } from 'three';
 import type { VehicleSpec } from '../types/game';
 import { ROADS } from '../data/worldConfig';
 import { solids, roundSites } from './sites';
+import { forEachTreeColliderNear } from './treeColliders';
 
 type Body = Pick<Vector3, 'x' | 'y' | 'z'>;
 
@@ -100,17 +101,36 @@ export function driveWithContacts(p: Body, v: Body, heading: number, dt: number,
       if (Math.abs(x) > b.halfX + 3 || Math.abs(z) > b.halfZ + 3 || p.y > b.top) continue;
       resolve(b, x, z);
     }
-    for (const b of roundSites) {
-      const x = p.x - b.x, z = p.z - b.z;
-      if (Math.abs(x) > b.radius + 3 || Math.abs(z) > b.radius + 3 || p.y > b.top) continue;
+    const resolveCircle = (cx: number, cz: number, radius: number) => {
+      const x = p.x - cx, z = p.z - cz;
+      if (Math.abs(x) > radius + 3 || Math.abs(z) > radius + 3) return;
       const side = Math.max(-halfWidth, Math.min(halfWidth, x * cos - z * sin));
       const end = Math.max(-halfLength, Math.min(halfLength, x * sin + z * cos));
       const dx = x - side * cos - end * sin, dz = z + side * sin - end * cos;
       const distance = Math.hypot(dx, dz);
-      if (distance >= b.radius) continue;
-      if (distance < 0.0001) push(1, 0, b.radius + 3 - x);
-      else push(dx / distance, dz / distance, b.radius - distance);
+      if (distance >= radius) return;
+      if (distance < 0.0001) {
+        // Dead-centre front/rear hits have no lateral component in (dx,dz);
+        // fall back to the centre-to-centre direction so the car is pushed
+        // straight back instead of being ejected sideways or slipping through.
+        const cdx = p.x - cx, cdz = p.z - cz;
+        const centreDistance = Math.hypot(cdx, cdz);
+        if (centreDistance > 0.0001) push(cdx / centreDistance, cdz / centreDistance, radius + 0.02);
+        else push(0, 1, radius + 0.02);
+      } else {
+        push(dx / distance, dz / distance, radius - distance);
+      }
+    };
+    for (const b of roundSites) {
+      if (p.y > b.top) continue;
+      resolveCircle(b.x, b.z, b.radius);
     }
+    // Trees and large shrubs. The sparse index means only trunks in the
+    // neighbouring cells are tested, regardless of total forest size.
+    forEachTreeColliderNear(p.x, p.z, 7.2, (b) => {
+      if (p.y > b.top + 0.3 || p.y < b.baseY - 6) return;
+      resolveCircle(b.x, b.z, b.radius);
+    });
   }
   return impact;
 }

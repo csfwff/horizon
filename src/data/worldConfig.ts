@@ -13,10 +13,11 @@ import type {
   RaceCheckpoint,
   RoadDefinition,
 } from '../types/game';
+import { smoothRoads } from './roadSmooth';
 
 export const WORLD_HALF_SIZE = 1100;
 export const WATER_LEVEL = -2.2;
-export const ROADS: RoadDefinition[] = CITY_ROADS;
+export const ROADS: RoadDefinition[] = smoothRoads(CITY_ROADS);
 export const RIVER_PATHS = CITY_RIVER_PATHS;
 export const CONFLUENCE = { x: 0, z: 0 };
 
@@ -304,8 +305,8 @@ export const BARN_FINDS: BarnFindDef[] = [
     id: 'barn_railway',
     name: '1932 蒸汽机车维修棚',
     lore: '发现尘封遗珍【翡冷翠 · 晓星 1978】图纸——昔年南下洋商留在此处车棚里的楔形孤品。',
-    x: -230,
-    z: -150,
+    x: -290,
+    z: -200,
     rewardCredits: 25000,
     rewardFame: 2200,
   },

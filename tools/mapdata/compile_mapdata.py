@@ -1011,7 +1011,7 @@ def build_occupancy(roads, rivers, lakes, rails, landuse, farms):
         occ.mask |= draw_mask(ops2)
     # Rectangular reserves for the large authored landmark complexes.
     # railway barn sits beside the freight yard, clear of the tunnel mouth
-    occ.mask |= draw_mask([('ellipse', -230, -150, 10, 10, 255)])
+    occ.mask |= draw_mask([('ellipse', -290, -200, 10, 10, 255)])
     rect_reserves = [
         (850, 110, 992, 398),     # market blocks
         (648, 726, 752, 796),     # movie palace
@@ -1504,8 +1504,9 @@ def build_city(roads, rivers, lakes, landuse, farms, rng_seed=20261223):
     road_checks = []
     for road in roads:
         clearance = road['width'] / 2 + road_shoulder(road) + 0.25
-        pts = [(n['x'], n['z']) for n in road['nodes']]
-        count = len(pts) if road.get('closed') else len(pts) - 1
+        closed = bool(road.get('closed'))
+        pts = road_game_points(road)
+        count = len(pts) if closed else len(pts) - 1
         for i in range(count):
             a, b = pts[i], pts[(i + 1) % len(pts)]
             road_checks.append((a[0], a[1], b[0], b[1], clearance))
@@ -1699,6 +1700,110 @@ def stitch(parts, eps=3.6, max_gap=80):
                 piece = piece[1:]
         pts.extend(piece)
     pts = rdp_protected(pts, [0, len(pts) - 1], eps)
+    return pts
+
+
+def chaikin_points(points, closed=False, iterations=2):
+    """Mirror of src/data/roadSmooth.ts so building clearance is checked
+    against the road centrelines the game actually renders."""
+    pts = [(p[0], p[1]) for p in points]
+    if len(pts) < 3:
+        return pts
+    for _ in range(iterations):
+        nxt = []
+        if closed:
+            for i in range(len(pts)):
+                a = pts[i]
+                b = pts[(i + 1) % len(pts)]
+                nxt.append((a[0] * 0.75 + b[0] * 0.25, a[1] * 0.75 + b[1] * 0.25))
+                nxt.append((a[0] * 0.25 + b[0] * 0.75, a[1] * 0.25 + b[1] * 0.75))
+        else:
+            nxt.append(pts[0])
+            for i in range(len(pts) - 1):
+                a = pts[i]
+                b = pts[i + 1]
+                nxt.append((a[0] * 0.75 + b[0] * 0.25, a[1] * 0.75 + b[1] * 0.25))
+                nxt.append((a[0] * 0.25 + b[0] * 0.75, a[1] * 0.25 + b[1] * 0.75))
+            nxt.append(pts[-1])
+        pts = nxt
+    return pts
+
+
+def road_tight_turns(points, closed, clearance):
+    n = len(points)
+    total = n if closed else max(0, n - 2)
+    count = 0
+    for i in range(total):
+        a = points[(i - 1) % n] if closed else points[i]
+        b = points[i] if closed else points[i + 1]
+        c = points[(i + 1) % n] if closed else points[i + 2]
+        l1 = math.hypot(b[0] - a[0], b[1] - a[1])
+        l2 = math.hypot(c[0] - b[0], c[1] - b[1])
+        if l1 < 0.2 or l2 < 0.2:
+            continue
+        dot = max(-1.0, min(1.0, ((b[0] - a[0]) * (c[0] - b[0]) + (b[1] - a[1]) * (c[1] - b[1])) / (l1 * l2)))
+        turn = math.acos(dot)
+        if turn < 0.1:
+            continue
+        radius = (l1 + l2) / (2 * math.tan(min(math.pi - 0.001, turn) / 2))
+        if radius < clearance:
+            count += 1
+    return count
+
+
+def relax_road_points(points, closed, clearance, cap, max_passes=30):
+    """Mirror of the mountain/rural curvature relaxation in roadSmooth.ts."""
+    def relax_once(pts):
+        n = len(pts)
+        out = list(pts)
+        for i in range(n):
+            if not closed and (i == 0 or i == n - 1):
+                continue
+            prev = pts[(i - 1 + n) % n]
+            nxt = pts[(i + 1) % n]
+            out[i] = (
+                pts[i][0] + ((prev[0] + nxt[0]) * 0.5 - pts[i][0]) * 0.5,
+                pts[i][1] + ((prev[1] + nxt[1]) * 0.5 - pts[i][1]) * 0.5,
+            )
+        return out
+
+    start = list(points)
+    current = list(points)
+    best = list(points)
+    best_danger = road_tight_turns(points, closed, clearance)
+    if best_danger == 0:
+        return points
+    stale = 0
+    for _ in range(max_passes):
+        current = relax_once(current)
+        danger = road_tight_turns(current, closed, clearance)
+        if danger < best_danger:
+            best = list(current)
+            best_danger = danger
+            stale = 0
+        else:
+            stale += 1
+        displacement = max(
+            math.hypot(current[i][0] - start[i][0], current[i][1] - start[i][1])
+            for i in range(len(current))
+        )
+        if displacement > cap:
+            break
+        if best_danger == 0 or stale > 7:
+            break
+    return best
+
+
+def road_game_points(road):
+    pts = [(n['x'], n['z']) for n in road['nodes']]
+    closed = bool(road.get('closed'))
+    if road.get('isTunnel') or len(pts) < 3:
+        return pts
+    pts = chaikin_points(pts, closed, 2)
+    if road.get('kind') in ('mountain', 'rural'):
+        clearance = road['width'] * 0.5 + 1.7
+        cap = 10.0 if road.get('kind') == 'mountain' else 6.0
+        pts = relax_road_points(pts, closed, clearance, cap)
     return pts
 
 

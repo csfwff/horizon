@@ -7,9 +7,9 @@ export const ROAD_APRON_WIDTH = 2.4;
 /** 地形在道路走廊内被压到路面以下多少，保证三角面不会顶穿路面。 */
 export const ROAD_BED_DROP = 0.62;
 /** 道路走廊在路肩之外继续压平的安全宽度。 */
-export const ROAD_FLAT_EXTRA = 6.0;
+export const ROAD_FLAT_EXTRA = 8.0;
 /** 压平区之后回接自然地形的过渡宽度。 */
-export const ROAD_BLEND_WIDTH = 9.0;
+export const ROAD_BLEND_WIDTH = 10.0;
 
 export type ShoulderMaterial = 'sidewalk' | 'gravel' | 'concrete';
 export type CenterLineStyle = 'dashed' | 'solid' | 'double' | 'none';

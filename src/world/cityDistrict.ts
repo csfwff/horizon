@@ -844,6 +844,117 @@ function buildStreetLampsAndSigns(ctx: StructureContext, lamps: LampField): void
 // ---------------------------------------------------------------------------
 // Highway gantries and toll plaza
 // ---------------------------------------------------------------------------
+/**
+ * Concrete substructure for every elevated road segment.
+ *
+ * The reference map marks viaduct sections on the main roads (alternating
+ * bridge pieces) but those decks previously had no visible support on the
+ * map, which made them read as floating ribbons in the valley. Grouping
+ * adjacent bridge segments and placing paired columns plus a cap beam at
+ * regular arc-length intervals supports both short flyovers and long
+ * interchange spans. The two authored landmark bridges have their own
+ * bespoke substructure and are skipped here.
+ */
+function buildBridgeSupports(ctx: StructureContext): void {
+  const columnBatch = new InstanceBatch();
+  const capBatch = new InstanceBatch();
+  const pierMat = new THREE.MeshStandardMaterial({
+    color: 0xb9b4a5,
+    roughness: 0.86,
+    metalness: 0.02,
+  });
+
+  for (const road of ROADS) {
+    if (road.id === 'red_bridge' || road.id === 'qingluan_bridge') continue;
+    const nodes = road.nodes;
+    const n = nodes.length;
+    const segCount = road.closed ? n : n - 1;
+    if (segCount < 1) continue;
+    const style = getRoadStyle(road);
+    const bridgeFlags: boolean[] = new Array(segCount).fill(false);
+    if (road.isBridge) bridgeFlags.fill(true);
+    else if (road.bridgeFrom) {
+      for (const i of road.bridgeFrom) if (i >= 0 && i < segCount) bridgeFlags[i] = true;
+    }
+    const segLens: number[] = [];
+    for (let i = 0; i < segCount; i++) {
+      const a = nodes[i], b = nodes[(i + 1) % n];
+      segLens.push(Math.hypot(b.x - a.x, b.z - a.z));
+    }
+
+    // Walk contiguous bridge runs. A wrapped run on a closed road simply
+    // becomes two runs at the seam, which still leaves every span supported.
+    const runs: Array<{ start: number; end: number }> = [];
+    {
+      let i = 0;
+      while (i < segCount) {
+        if (!bridgeFlags[i]) { i++; continue; }
+        const start = i;
+        while (i < segCount && bridgeFlags[i]) i++;
+        runs.push({ start, end: i - 1 });
+      }
+    }
+
+    for (const run of runs) {
+      let runLen = 0;
+      for (let i = run.start; i <= run.end; i++) runLen += segLens[i];
+      if (runLen < 6) continue;
+      const spacing = road.kind === 'highway' ? 27 : 23;
+      const count = Math.max(1, Math.floor(runLen / spacing));
+      const supportCount = Math.min(80, count);
+
+      for (let k = 0; k < supportCount; k++) {
+        const s = runLen * ((k + 0.5) / supportCount);
+        let acc = 0;
+        let seg = run.start;
+        while (seg < run.end && acc + segLens[seg] < s) {
+          acc += segLens[seg];
+          seg++;
+        }
+        const a = nodes[seg];
+        const b = nodes[(seg + 1) % n];
+        const len = segLens[seg];
+        if (len < 0.5) continue;
+        const t = Math.max(0, Math.min(1, (s - acc) / len));
+        const x = a.x + (b.x - a.x) * t;
+        const z = a.z + (b.z - a.z) * t;
+        const y = a.y + (b.y - a.y) * t;
+        const dx = (b.x - a.x) / len;
+        const dz = (b.z - a.z) / len;
+        const ground = getTerrainHeight(x, z);
+        const deckTop = y + getRoadTopOffset(road) - style.shoulderDrop;
+        const underside = deckTop - 0.9;
+        const capH = 0.7;
+        const columnTop = underside - capH;
+        const columnBottom = ground - 0.75;
+        const height = columnTop - columnBottom;
+        if (height < 1.4) continue;
+
+        const rotY = Math.atan2(dx, dz);
+        const lateral = Math.max(1.25, Math.min(4.8, road.width * 0.3));
+        const columnRadius = road.kind === 'highway' ? 0.64 : 0.43;
+        const halfCap = lateral + Math.max(1.0, columnRadius * 1.9);
+        // Cap beam spans both bearings and sits directly beneath the deck.
+        capBatch.add(x, underside - capH * 0.5, z, rotY, halfCap * 2, capH, 1.45);
+        for (const side of [-1, 1]) {
+          // For rotY = atan2(dx, dz) the local +X axis is the lateral
+          // vector (dz, -dx); the two columns sit under the cap ends.
+          const cx = x + dz * lateral * side;
+          const cz = z - dx * lateral * side;
+          columnBatch.add(cx, (columnTop + columnBottom) * 0.5, cz, 0, columnRadius, height, columnRadius);
+        }
+      }
+    }
+  }
+
+  const columnGeo = new THREE.CylinderGeometry(0.76, 1, 1, 8);
+  const capGeo = new THREE.BoxGeometry(1, 1, 1);
+  const columns = columnBatch.build(columnGeo, pierMat, true, true);
+  const caps = capBatch.build(capGeo, pierMat, true, true);
+  if (columns) ctx.scene.add(columns);
+  if (caps) ctx.scene.add(caps);
+}
+
 function buildHighwayFurniture(ctx: StructureContext): void {
   const road = ROADS.find((item) => item.id === 'expressway_main');
   if (!road) return;
@@ -1274,6 +1385,7 @@ export function buildCityStructures(ctx: StructureContext): void {
   buildCityBuildings(ctx);
   buildCampuses(ctx);
   buildHighwayFurniture(ctx);
+  buildBridgeSupports(ctx);
   const lamps: LampField = { pole: new InstanceBatch(), arm: new InstanceBatch(), bulb: new InstanceBatch() };
   buildQingluanBridge(ctx, lamps);
   buildStreetLampsAndSigns(ctx, lamps);

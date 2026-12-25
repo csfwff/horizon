@@ -267,6 +267,29 @@ const cuts = [...FLAT_SEGMENTS, ...BRIDGE_SEGMENTS].map((seg) => {
   };
 });
 
+// Wide-cell index for the road cut pass. The terrain height is sampled over a
+// 320² grid at boot and every physics step samples the mesh; walking all road
+// cuts for each sample made terrain building and teleports noticeably slow
+// after the road network was smoothed into thousands of short segments.
+const CUT_CELL = 64;
+const CUT_MIN = -WORLD_HALF_SIZE - 80;
+const CUT_COLS = Math.ceil((WORLD_HALF_SIZE * 2 + 160) / CUT_CELL) + 1;
+const CUT_CELLS = new Map<number, typeof cuts>();
+for (const cut of cuts) {
+  const x0 = Math.max(0, Math.floor((cut.left - CUT_MIN) / CUT_CELL));
+  const x1 = Math.min(CUT_COLS - 1, Math.floor((cut.right - CUT_MIN) / CUT_CELL));
+  const z0 = Math.max(0, Math.floor((cut.north - CUT_MIN) / CUT_CELL));
+  const z1 = Math.min(CUT_COLS - 1, Math.floor((cut.south - CUT_MIN) / CUT_CELL));
+  for (let cz = z0; cz <= z1; cz++) {
+    for (let cx = x0; cx <= x1; cx++) {
+      const key = cz * CUT_COLS + cx;
+      const list = CUT_CELLS.get(key);
+      if (list) list.push(cut);
+      else CUT_CELLS.set(key, [cut]);
+    }
+  }
+}
+
 export function smoothstep(edge0: number, edge1: number, x: number): number {
   const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
   return t * t * (3 - 2 * t);
@@ -427,7 +450,13 @@ export function getTerrainHeight(x: number, z: number): number {
   }
 
   const uncut = h;
-  for (const cut of cuts) {
+  const cutCx = Math.floor((x - CUT_MIN) / CUT_CELL);
+  const cutCz = Math.floor((z - CUT_MIN) / CUT_CELL);
+  const localCuts = cutCx >= 0 && cutCz >= 0 && cutCx < CUT_COLS && cutCz < CUT_COLS
+    ? CUT_CELLS.get(cutCz * CUT_COLS + cutCx)
+    : cuts;
+  if (!localCuts) return h;
+  for (const cut of localCuts) {
     if (x < cut.left || x > cut.right || z < cut.north || z > cut.south) continue;
     const s = cut.seg;
     if (s.lenSq < 1e-6) continue;
@@ -438,6 +467,56 @@ export function getTerrainHeight(x: number, z: number): number {
     h = Math.min(h, bed + (uncut - bed) * smoothstep(cut.radius, cut.radius + ROAD_BLEND_WIDTH, dist));
   }
   return h;
+}
+
+// ---------------------------------------------------------------------------
+// Rendered terrain mesh (shared by worldBuilder and driving collision).
+// The visible mesh uses the same sampled grid and triangle diagonal as
+// `getTerrainMeshHeight`; off-road driving therefore sits exactly on the
+// triangles the player sees instead of on the finer analytic height field.
+// ---------------------------------------------------------------------------
+export const TERRAIN_MESH_SEGMENTS = 320;
+const TERRAIN_MESH_STRIDE = TERRAIN_MESH_SEGMENTS + 1;
+const TERRAIN_MESH_SIZE = WORLD_HALF_SIZE * 2;
+const TERRAIN_MESH_STEP = TERRAIN_MESH_SIZE / TERRAIN_MESH_SEGMENTS;
+let terrainMeshHeights: Float32Array | null = null;
+
+export function getTerrainMeshHeights(): Float32Array {
+  if (terrainMeshHeights) return terrainMeshHeights;
+  const stride = TERRAIN_MESH_STRIDE;
+  const heights = new Float32Array(stride * stride);
+  for (let j = 0; j < stride; j++) {
+    const z = j * TERRAIN_MESH_STEP - WORLD_HALF_SIZE;
+    for (let i = 0; i < stride; i++) {
+      const x = i * TERRAIN_MESH_STEP - WORLD_HALF_SIZE;
+      heights[j * stride + i] = getTerrainHeight(x, z);
+    }
+  }
+  terrainMeshHeights = heights;
+  return heights;
+}
+
+/** Height of the rendered terrain triangle under (x,z). */
+export function getTerrainMeshHeight(x: number, z: number): number {
+  if (x < -WORLD_HALF_SIZE || x > WORLD_HALF_SIZE || z < -WORLD_HALF_SIZE || z > WORLD_HALF_SIZE) {
+    return getTerrainHeight(x, z);
+  }
+  const heights = getTerrainMeshHeights();
+  const u = (x + WORLD_HALF_SIZE) / TERRAIN_MESH_SIZE * TERRAIN_MESH_SEGMENTS;
+  const v = (z + WORLD_HALF_SIZE) / TERRAIN_MESH_SIZE * TERRAIN_MESH_SEGMENTS;
+  const i = Math.max(0, Math.min(TERRAIN_MESH_SEGMENTS - 1, Math.floor(u)));
+  const j = Math.max(0, Math.min(TERRAIN_MESH_SEGMENTS - 1, Math.floor(v)));
+  const a = Math.max(0, Math.min(1, u - i));
+  const b = Math.max(0, Math.min(1, v - j));
+  const stride = TERRAIN_MESH_STRIDE;
+  const k = j * stride + i;
+  const h00 = heights[k];
+  const h10 = heights[k + 1];
+  const h01 = heights[k + stride];
+  const h11 = heights[k + stride + 1];
+  return a + b <= 1
+    ? h00 * (1 - a - b) + h10 * a + h01 * b
+    : h11 * (a + b - 1) + h01 * (1 - a) + h10 * (1 - b);
 }
 
 export function getRampElevation(x: number, z: number): { onRamp: boolean; y: number; ramp?: RampDef } {
@@ -476,7 +555,10 @@ export function sampleDrivingSurface(
   isWinter: boolean,
   isSpring: boolean,
 ): DrivingSurfaceSample {
-  const terrainY = getTerrainHeight(x, z);
+  // The car must follow the same triangle mesh that is rendered. Using the
+  // finer analytic height here made cars sink into coarse terrain triangles
+  // on slopes and mountain switchbacks.
+  const terrainY = getTerrainMeshHeight(x, z);
 
   // 1. 优先判定特技飞跃跳台
   const ramp = getRampElevation(x, z);
@@ -501,7 +583,17 @@ export function sampleDrivingSurface(
 
   // 2. 隧道内部通道与洞外引道
   const tunnelSeg = closestPointOnSegments(x, z, TUNNEL_SEGMENTS, currentY - 7.5, currentY + 1.2);
-  if (tunnelSeg.seg) {
+  // At a portal another ground road can meet the tunnel mouth (the mountain
+  // loop starts at the north portal). If that road is the layer the car is
+  // actually on, let it win instead of teleporting the car onto the tunnel
+  // approach slab.
+  const portalGround = closestPointOnSegments(
+    x, z, GROUND_SEGMENTS, currentY - 2.5, currentY + 2.5, currentY,
+  );
+  const portalOnGround = !!portalGround.seg &&
+    portalGround.dist <= getRoadShoulderHalfWidth(portalGround.seg.road) + 0.05 &&
+    Math.abs(portalGround.y - currentY) + 0.02 <= Math.abs(tunnelSeg.y - currentY);
+  if (tunnelSeg.seg && !portalOnGround) {
     const road = tunnelSeg.seg.road;
     const shoulderHalf = getRoadShoulderHalfWidth(road);
     const nearFloor = tunnelSeg.dist < 0.5 || Math.abs(tunnelSeg.y - currentY) < 0.45;

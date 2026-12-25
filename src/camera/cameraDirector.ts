@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { solids, roundSites } from '../world/sites';
 import { ROADS } from '../data/worldConfig';
+import { getTerrainMeshHeight } from '../world/terrain';
 
 const tunnels = ROADS.flatMap(road => road.tunnelRange ? [{
   x: road.nodes[1].x, halfWidth: road.width / 2,
@@ -67,6 +68,36 @@ export class CameraDirector {
       const t = (u - Math.sqrt(discriminant)) / v;
       if (t > 0 && origin.y + dir.y * t < b.top) reach = Math.min(reach, t);
     }
+
+    // Terrain occlusion / floor: the chase camera may sit on the uphill side
+    // of a cut, on a switchback bank or behind a ridge. Sample the sightline
+    // against the rendered mesh and pull in, then keep the lens above ground.
+    // Tunnel interiors are exempt so the camera can follow the car under the
+    // mountain (the bore shader cuts the visible hill).
+    const cameraInTunnel = (x: number, z: number): boolean => tunnels.some((tunnel) =>
+      Math.abs(x - tunnel.x) < tunnel.halfWidth + 6 &&
+      z > tunnel.start - 8 && z < tunnel.end + 8,
+    );
+    const carInTunnel = cameraInTunnel(car.position.x, car.position.z) ||
+      tunnels.some((tunnel) =>
+        Math.abs(car.position.x - tunnel.x) < tunnel.halfWidth + 9 &&
+        car.position.z > tunnel.start - 10 && car.position.z < tunnel.end + 10,
+      );
+    if (!carInTunnel) {
+      const samples = 8;
+      for (let i = 1; i <= samples; i++) {
+        const t = i / samples;
+        const px = origin.x + dir.x * distance * t;
+        const py = origin.y + dir.y * distance * t;
+        const pz = origin.z + dir.z * distance * t;
+        const meshY = getTerrainMeshHeight(px, pz);
+        if (py < meshY + 0.42) {
+          reach = Math.min(reach, distance * Math.max(0.14, (i - 1) / samples - 0.035));
+          break;
+        }
+      }
+    }
+
     this.camera.position.copy(this.camPos);
     this.focus.copy(this.camLook);
     if (reach < distance) {
@@ -74,6 +105,10 @@ export class CameraDirector {
       const squeeze = 1 - reach / distance;
       this.camera.position.y += squeeze * 3;
       this.focus.lerp(origin, squeeze);
+    }
+    if (!cameraInTunnel(this.camera.position.x, this.camera.position.z)) {
+      const floor = getTerrainMeshHeight(this.camera.position.x, this.camera.position.z) + 0.64;
+      if (this.camera.position.y < floor) this.camera.position.y = floor;
     }
     this.camera.lookAt(this.focus);
   }

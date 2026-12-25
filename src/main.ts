@@ -22,6 +22,7 @@ import type {
 } from './types/game';
 import { createProgressFromSave, saveProgress } from './systems/progressStore';
 import { settleStuntResult } from './systems/stuntScoring';
+import { treeColliderCount, treeColliderSnapshot } from './world/treeColliders';
 import { HudManager, type MenuTab } from './ui/hud';
 import './ui/styles.css';
 import { RacePack } from './vehicles/racePack';
@@ -82,6 +83,7 @@ const playerCar = new SimcadeCarController(scene, VEHICLES[0]);
 if (import.meta.env.DEV) {
   (window as unknown as { __horizonDebug?: unknown }).__horizonDebug = {
     THREE, scene, camera, renderer, world, playerCar,
+    treeColliders: () => ({ count: treeColliderCount(), sample: treeColliderSnapshot() }),
   };
 }
 const pack = new RacePack(scene);
@@ -90,6 +92,7 @@ const cameraDirector = new CameraDirector(camera, playerCar.visual);
 let currentSeasonId: SeasonId = 'spring';
 let currentVehicleIdx = 0;
 let appMode: GameMode = 'title';
+let mapOpen = false;
 if (import.meta.env.DEV) {
   const debug = (window as unknown as { __horizonDebug?: Record<string, unknown> }).__horizonDebug;
   if (debug) debug.getMode = () => appMode;
@@ -186,6 +189,17 @@ function ensureAudio(): void {
 function clearInputs(): void {
   Object.assign(keyInput, IDLE_INPUT);
   Object.assign(touchInput, IDLE_INPUT);
+}
+
+/** Full-screen paper map. Opening it pauses the simulation and releases keys. */
+function setMapOpen(open: boolean): void {
+  if (mapOpen === open) return;
+  if (open && appMode !== 'driving' && appMode !== 'menu') return;
+  mapOpen = open;
+  clearInputs();
+  hud.setMapOpen(open);
+  if (appMode === 'driving') sound.setPaused(open);
+  sound.playChime('ui');
 }
 
 function setCanvasFilter(filter: PhotoFilter): void {
@@ -955,6 +969,7 @@ hud = new HudManager(hudRoot, {
     resetCarAtCurrentPlace();
     sound.playChime('ui');
   },
+  onMapToggle: () => setMapOpen(!mapOpen),
   onTouchInput: (key, pressed) => {
     ensureAudio();
     touchInput[key] = pressed;
@@ -983,6 +998,24 @@ sound.setSeason(currentSeasonId);
 // --------------------------------------------------------------- input & UI
 window.addEventListener('keydown', (e) => {
   const code = e.code;
+
+  // The full map is a paused paper overlay: Tab opens/closes it, Esc folds it
+  // away, and every other driving hotkey is intentionally swallowed while it
+  // covers the road.
+  if (mapOpen) {
+    if (code === 'Tab' || code === 'Escape') {
+      e.preventDefault();
+      setMapOpen(false);
+    }
+    return;
+  }
+  if (code === 'Tab') {
+    if (appMode === 'driving' || appMode === 'menu') {
+      e.preventDefault();
+      setMapOpen(true);
+    }
+    return;
+  }
 
   if (appMode === 'driving') {
     if (code === 'KeyW' || code === 'ArrowUp') keyInput.throttle = true;
@@ -1162,52 +1195,58 @@ function frame(nowMs: number): void {
   const season = SEASONS[currentSeasonId];
 
   if (appMode === 'driving') {
-    if (racePhase === 'countdown') updateRaceCountdown(dt);
+    if (mapOpen) {
+      // The paper map is a paused sheet: freeze physics, timers, rivals and
+      // audio, then keep the HUD/overview alive for reading the road ahead.
+      updateHudForCurrentState(lastTelemetry);
+    } else {
+      if (racePhase === 'countdown') updateRaceCountdown(dt);
 
-    const mergedInput: InputState = {
-      throttle: keyInput.throttle || touchInput.throttle,
-      brake: keyInput.brake || touchInput.brake,
-      left: keyInput.left || touchInput.left,
-      right: keyInput.right || touchInput.right,
-      handbrake: keyInput.handbrake || touchInput.handbrake,
-      boost: keyInput.boost || touchInput.boost,
-    };
-    const carInput = racePhase === 'countdown' ? IDLE_INPUT : mergedInput;
-    if (racePhase === 'running' && progress.raceActive) {
-      pack.update(Math.min(dt, SimcadeCarController.maxStep), currentSeasonId === 'winter', playerCar.position);
+      const mergedInput: InputState = {
+        throttle: keyInput.throttle || touchInput.throttle,
+        brake: keyInput.brake || touchInput.brake,
+        left: keyInput.left || touchInput.left,
+        right: keyInput.right || touchInput.right,
+        handbrake: keyInput.handbrake || touchInput.handbrake,
+        boost: keyInput.boost || touchInput.boost,
+      };
+      const carInput = racePhase === 'countdown' ? IDLE_INPUT : mergedInput;
+      if (racePhase === 'running' && progress.raceActive) {
+        pack.update(Math.min(dt, SimcadeCarController.maxStep), currentSeasonId === 'winter', playerCar.position);
+      }
+      const telemetry = playerCar.update(dt, carInput, season, pack.contacts);
+      lastTelemetry = telemetry;
+
+      updateGameplayMechanics(dt, nowSec, telemetry);
+      updatePlayerStats(dt, telemetry);
+      updateTelemetryFeedback(telemetry, nowSec);
+
+      if (flashTimer > 0) {
+        flashTimer -= dt;
+        if (flashTimer <= 0) hud.setCountdown(null);
+      }
+
+      sound.updateCarAudio({
+        rpm: telemetry.rpm,
+        speedKmh: telemetry.speedKmh,
+        drifting: telemetry.drifting,
+        isElectric: VEHICLES[currentVehicleIdx].isElectric,
+        boosting: telemetry.boosting,
+        throttle: carInput.throttle ? 1 : 0,
+        surface: telemetry.surface,
+        inTunnel: telemetry.surface === 'tunnel',
+      });
+
+      cameraDirector.update(
+        dt,
+        nowSec,
+        'driving',
+        playerCar,
+        telemetry.speedKmh,
+        telemetry.boosting,
+      );
+      updateHudForCurrentState(telemetry);
     }
-    const telemetry = playerCar.update(dt, carInput, season, pack.contacts);
-    lastTelemetry = telemetry;
-
-    updateGameplayMechanics(dt, nowSec, telemetry);
-    updatePlayerStats(dt, telemetry);
-    updateTelemetryFeedback(telemetry, nowSec);
-
-    if (flashTimer > 0) {
-      flashTimer -= dt;
-      if (flashTimer <= 0) hud.setCountdown(null);
-    }
-
-    sound.updateCarAudio({
-      rpm: telemetry.rpm,
-      speedKmh: telemetry.speedKmh,
-      drifting: telemetry.drifting,
-      isElectric: VEHICLES[currentVehicleIdx].isElectric,
-      boosting: telemetry.boosting,
-      throttle: carInput.throttle ? 1 : 0,
-      surface: telemetry.surface,
-      inTunnel: telemetry.surface === 'tunnel',
-    });
-
-    cameraDirector.update(
-      dt,
-      nowSec,
-      'driving',
-      playerCar,
-      telemetry.speedKmh,
-      telemetry.boosting,
-    );
-    updateHudForCurrentState(telemetry);
   } else if (appMode === 'title') {
     cameraDirector.update(dt, nowSec, 'title', playerCar, 0, false);
     sound.updateCarAudio({
